@@ -222,6 +222,26 @@ def estimate_vram_mvs_max_image_size(
     }
 
 
+def compute_plane_mad_tolerance(
+    signed_residuals: np.ndarray,
+    alpha: float = 0.01,
+    spacing_floor: float = 1.0e-6,
+) -> tuple[float, float]:
+    """Derive a scale-invariant plane thickness tolerance from signed residuals via MAD.
+
+    Returns (sigma_hat, chi2_tol) where sigma_hat = 1.4826 * MAD(r) and
+    chi2_tol = max(sqrt(chi2_{1, 1-alpha}) * sigma_hat, spacing_floor).
+    """
+    r = np.asarray(signed_residuals, dtype=np.float64)
+    if len(r) == 0:
+        return spacing_floor, spacing_floor
+    med = float(np.median(r))
+    mad = float(np.median(np.abs(r - med)))
+    sigma_hat = max(MAD_TO_SIGMA * mad, spacing_floor * 0.25)
+    tol = max(chi2_radius(1, alpha) * sigma_hat, spacing_floor)
+    return sigma_hat, tol
+
+
 def largest_gap_component_mask(
     sizes: np.ndarray,
     min_abs_size: int = 1,

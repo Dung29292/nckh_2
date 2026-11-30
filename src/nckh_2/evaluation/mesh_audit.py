@@ -24,7 +24,7 @@ import open3d as o3d
 from scipy.spatial import cKDTree
 
 from nckh_2.backends.alignment import compute_pose_skew
-from nckh_2.backends.geometry import _spatial_connected_components
+from nckh_2.backends.geometry import _spatial_connected_components, is_mesh_watertight
 from nckh_2.backends.smoothing import _compute_face_geometry
 from nckh_2.evaluation.metrics import (
     evaluate_detail_preservation,
@@ -210,7 +210,7 @@ def audit_mesh(
 
     nm_edges = len(mesh.get_non_manifold_edges(allow_boundary_edges=True))
     nm_verts = len(mesh.get_non_manifold_vertices())
-    watertight = bool(mesh.is_watertight())
+    watertight = is_mesh_watertight(mesh)
 
     ar, min_ang, areas = compute_triangle_quality(verts, tris)
     eps_area = max(1e-12, 1e-10 * diag * diag)

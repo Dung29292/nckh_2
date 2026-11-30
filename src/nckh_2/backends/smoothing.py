@@ -124,7 +124,9 @@ def bilateral_normal_smooth(
     face_edge = v_edge[tris].mean(axis=1)
 
     sigma_r_face = np.full(n_f, float(sigma_r), dtype=np.float64)
-    sigma_r_face *= np.where(face_conf >= 0.85, 0.85, 1.0 + 0.50 * (1.0 - face_conf))
+    # Smooth occluded/interpolated regions (face_conf < 0.85) more strongly to eliminate streaks
+    # while preserving sharp observed edges (face_conf >= 0.85).
+    sigma_r_face *= np.where(face_conf >= 0.85, 0.88, 1.0 + 0.85 * (1.0 - face_conf))
     sigma_r_face *= np.clip(1.0 - 0.45 * face_edge, 0.45, 1.0)
     sigma_r_face = np.maximum(sigma_r_face, 0.08)
 
@@ -166,7 +168,22 @@ def bilateral_normal_smooth(
     curv0 = compute_discrete_curvature(out)
     curv_scale = max(float(np.percentile(curv0, 90)), 1e-4)
     crease_factor = np.clip(np.maximum(curv0 / curv_scale, v_edge), 0.0, 1.0)
-    eff_anchor = (anchor_weight * v_conf * (0.10 + 0.90 * crease_factor))[:, None]
+    # Anchor open boundary vertices so thin rims, spoke cutouts, and open borders do not curl or shrink
+    edges_all = np.vstack([
+        np.sort(tris[:, [0, 1]], axis=1),
+        np.sort(tris[:, [1, 2]], axis=1),
+        np.sort(tris[:, [2, 0]], axis=1),
+    ])
+    edge_keys = edges_all[:, 0].astype(np.int64) * int(n_v) + edges_all[:, 1].astype(np.int64)
+    uniq_k, uniq_idx, uniq_cnt = np.unique(edge_keys, return_index=True, return_counts=True)
+    bnd_mask = np.zeros(n_v, dtype=bool)
+    bnd_edges = edges_all[uniq_idx[uniq_cnt == 1]]
+    if len(bnd_edges) > 0:
+        bnd_mask[bnd_edges.ravel()] = True
+    eff_anchor_1d = anchor_weight * v_conf * (0.10 + 0.90 * crease_factor)
+    if np.any(bnd_mask):
+        eff_anchor_1d = np.where(bnd_mask, np.maximum(eff_anchor_1d, 0.45), eff_anchor_1d)
+    eff_anchor = eff_anchor_1d[:, None]
 
     for _ in range(max(0, int(vertex_iter))):
         c_cur = verts_cur[tris].mean(axis=1)

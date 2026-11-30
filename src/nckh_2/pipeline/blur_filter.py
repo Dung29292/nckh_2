@@ -136,7 +136,7 @@ def select_optimized_keyframes(
             chosen_set.add(best_i)
             chosen.append(best_i)
 
-    # Bo sung tu cac ung vien sac net nhat neu co bin rong do quang duong khong deu
+    # Fill any empty bins using sharpest remaining frames
     if len(chosen) < max_frames:
         remaining = [int(i) for i in np.argsort(-quality) if int(i) not in chosen_set]
         for idx in remaining[: max_frames - len(chosen)]:
@@ -144,7 +144,53 @@ def select_optimized_keyframes(
             chosen.append(idx)
 
     chosen.sort()
-    return chosen[:max_frames]
+
+    # 5. Angular / temporal bridge constraint: prevent large consecutive motion gaps across the full
+    #    horizontal sweep and elevation transitions so Step 3 SfM does not fracture into angular gaps.
+    max_gap_mult = float(prep.get("max_bridge_gap_mult", cfg_b.get("max_bridge_gap_mult", 1.85)))
+    if len(chosen) >= 4 and max_gap_mult > 1.0:
+        total_motion = max(float(cum_coord[-1] - cum_coord[0]), 1.0e-6)
+        target_step = total_motion / float(max(len(chosen) - 1, 1))
+        max_allowed_gap = max_gap_mult * target_step
+        max_bridge_passes = min(len(chosen), 20)
+        for _ in range(max_bridge_passes):
+            gaps = [float(cum_coord[chosen[i + 1]] - cum_coord[chosen[i]]) for i in range(len(chosen) - 1)]
+            worst_pos = int(np.argmax(gaps))
+            if gaps[worst_pos] <= max_allowed_gap:
+                break
+            lo_idx, hi_idx = chosen[worst_pos], chosen[worst_pos + 1]
+            if hi_idx - lo_idx <= 1:
+                break
+            mid_motion = 0.5 * (float(cum_coord[lo_idx]) + float(cum_coord[hi_idx]))
+            span_cands = [i for i in range(lo_idx + 1, hi_idx) if i not in chosen_set]
+            if not span_cands:
+                break
+            # Prefer sharp candidates near the midpoint of the motion gap
+            bridge_idx = max(
+                span_cands,
+                key=lambda i: float(quality[i]) / (1.0 + abs(float(cum_coord[i]) - mid_motion) / max(target_step, 1.0e-6)),
+            )
+            if len(chosen) < max_frames_cap:
+                chosen.append(bridge_idx)
+                chosen_set.add(bridge_idx)
+            else:
+                # Swap out the most redundant interior frame (smallest combined neighbor motion span)
+                if len(chosen) >= 3:
+                    redundancy = [
+                        float(cum_coord[chosen[k + 1]] - cum_coord[chosen[k - 1]])
+                        for k in range(1, len(chosen) - 1)
+                    ]
+                    drop_pos = 1 + int(np.argmin(redundancy))
+                    if redundancy[drop_pos - 1] < gaps[worst_pos]:
+                        drop_idx = chosen.pop(drop_pos)
+                        chosen_set.discard(drop_idx)
+                        chosen.append(bridge_idx)
+                        chosen_set.add(bridge_idx)
+                    else:
+                        break
+            chosen.sort()
+
+    return chosen[:max_frames_cap]
 
 
 def run(sample_name: str, cfg: dict[str, Any]) -> None:
@@ -160,19 +206,37 @@ def run(sample_name: str, cfg: dict[str, Any]) -> None:
     cap = cv2.VideoCapture(str(video))
     total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or None
 
+    cfg_stride = int(b.get("analyze_stride", 0))
+    if cfg_stride > 0:
+        stride = cfg_stride
+    elif total is not None and total > 900:
+        stride = 3
+    elif total is not None and total > 400:
+        stride = 2
+    else:
+        stride = 1
+
     scores = []
     tenengrads = []
     isotropies = []
     laplacians = []
     flow_mags = []
     jerks = []
+    raw_indices: list[int] = []
 
     prev_gray = None
     prev_mag = 0.0
 
-    pbar = tqdm(total=total, desc="Buoc 1a: Phan tich do net & do rung giat (Anti-Shake)")
+    pbar = tqdm(total=total, desc=f"Buoc 1a: Phan tich do net & do rung giat (stride={stride})")
+    raw_idx = 0
     while True:
-        ok, frame = cap.read()
+        if not cap.grab():
+            break
+        if raw_idx % stride != 0:
+            raw_idx += 1
+            pbar.update(1)
+            continue
+        ok, frame = cap.retrieve()
         if not ok:
             break
 
@@ -186,6 +250,7 @@ def run(sample_name: str, cfg: dict[str, Any]) -> None:
         tenengrads.append(ten)
         isotropies.append(iso)
         laplacians.append(lap)
+        raw_indices.append(raw_idx)
 
         if prev_gray is not None:
             flow = dis.calc(prev_gray, gray, None)
@@ -202,6 +267,7 @@ def run(sample_name: str, cfg: dict[str, Any]) -> None:
         flow_mags.append(mag)
         jerks.append(jerk)
         prev_gray = gray
+        raw_idx += 1
         pbar.update(1)
 
     cap.release()
@@ -219,6 +285,7 @@ def run(sample_name: str, cfg: dict[str, Any]) -> None:
         cfg_p=cfg.get("preprocess", {}),
     )
     keep_set = set(keep)
+    keep_raw_set = {raw_indices[i] for i in keep}
 
     out = sdir / "frames_sharp"
     out.mkdir(exist_ok=True)
@@ -229,18 +296,21 @@ def run(sample_name: str, cfg: dict[str, Any]) -> None:
     d = int(b.get("denoise_d", 5))
     sc = float(b.get("denoise_sigma_color", 25))
     ss = float(b.get("denoise_sigma_space", 25))
+    max_keep_raw = max(keep_raw_set) if keep_raw_set else -1
 
     cap = cv2.VideoCapture(str(video))
     n = 0
-    pbar = tqdm(total=len(scores), desc="Buoc 1b: Xuat frame sac net & khu nhieu ISO")
+    pbar = tqdm(total=max_keep_raw + 1 if max_keep_raw >= 0 else 0, desc="Buoc 1b: Xuat frame sac net & khu nhieu ISO")
     idx = 0
-    while True:
-        ok, frame = cap.read()
-        if not ok:
+    while idx <= max_keep_raw:
+        if not cap.grab():
             break
-        if idx in keep_set:
+        if idx in keep_raw_set:
+            ok, frame = cap.retrieve()
+            if not ok:
+                break
             h, w = frame.shape[:2]
-            scale = float(b.get("save_max_side", 1920)) / max(h, w)
+            scale = float(b.get("save_max_side", 1600)) / max(h, w)
             if scale < 1.0:
                 frame = cv2.resize(frame, (int(w * scale), int(h * scale)), interpolation=cv2.INTER_AREA)
 

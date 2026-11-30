@@ -16,9 +16,64 @@ from typing import Any
 import cv2
 import numpy as np
 
-from nckh_2.backends.colmap_io import count_colmap_images, read_colmap_sparse_positions
+from nckh_2.backends.colmap_io import (
+    TrajectoryDiagnostics,
+    analyze_spherical_trajectory,
+    count_colmap_images,
+    load_camera_pose_records,
+    read_colmap_sparse_positions,
+)
 from nckh_2.core import paths
 from nckh_2.core.types import SceneContext, StageResult
+
+
+def build_sequential_ring_pairs(
+    image_names: list[str],
+    overlap: int = 8,
+    tail_frac: float = 0.15,
+    out_path: Path | None = None,
+) -> Path:
+    """Generate sequential + circular ring-closure image pairs for COLMAP custom matching.
+
+    Connects each frame i to its next `overlap` frames and closes the orbit ring by linking
+    the trailing `tail_frac` frames back to the leading `tail_frac` frames.
+    """
+    n = len(image_names)
+    pairs: set[tuple[int, int]] = set()
+    ov = max(1, int(overlap))
+    for i in range(n):
+        for off in range(1, min(ov + 1, n)):
+            j = i + off
+            if j < n:
+                pairs.add((i, j))
+    # Circular loop closure between end of sequence and beginning of sequence
+    k_tail = max(1, int(round(float(tail_frac) * n)))
+    for i in range(max(0, n - k_tail), n):
+        for j in range(0, min(k_tail, n)):
+            if i != j:
+                a, b = (i, j) if i < j else (j, i)
+                pairs.add((a, b))
+
+    target = out_path if out_path is not None else Path("pairs.txt")
+    target.parent.mkdir(parents=True, exist_ok=True)
+    lines = [f"{image_names[a]} {image_names[b]}" for a, b in sorted(pairs)]
+    target.write_text("\n".join(lines) + ("\n" if lines else ""), encoding="utf-8")
+    return target
+
+
+def resolve_matching_method(rc: dict[str, Any]) -> str:
+    """Resolve effective COLMAP matching strategy from config and capture_mode.
+
+    In `auto` mode:
+      - `turntable`: selects `sequential_ring` (sequential neighbors + circular head-tail loop closure)
+        so symmetric opposite object faces are never falsely cross-matched into a folded 180-deg arc.
+      - `orbit`: selects `exhaustive` to lock multi-elevation cross-links across the static background.
+    """
+    raw = str(rc.get("matching_method", "auto")).strip().lower()
+    if raw == "auto":
+        cap_mode = str(rc.get("capture_mode", "orbit")).strip().lower()
+        return "sequential_ring" if cap_mode == "turntable" else "exhaustive"
+    return raw
 
 
 def _run(cmd: list[str]) -> None:
@@ -50,18 +105,14 @@ def _promote_largest_model(sparse_dir: Path) -> None:
 def _finish_process_data(sdir: Path, nf_dir: Path, cfg: dict[str, Any] | None = None) -> Path:
     images = sdir / "frames_sharp"
     method = (cfg or {}).get("reconstruction", {}).get("method", "colmap_mvs")
-    if method != "colmap_mvs" or shutil.which("ns-process-data"):
-        try:
-            _run([
-                "ns-process-data", "images",
-                "--data", str(images),
-                "--output-dir", str(nf_dir),
-                "--skip-colmap",
-                "--skip-image-processing",
-            ])
-        except FileNotFoundError:
-            if method != "colmap_mvs":
-                raise
+    if method != "colmap_mvs":
+        _run([
+            "ns-process-data", "images",
+            "--data", str(images),
+            "--output-dir", str(nf_dir),
+            "--skip-colmap",
+            "--skip-image-processing",
+        ])
     images_out = nf_dir / "images"
     images_out.mkdir(exist_ok=True)
     for p in images.glob("frame_*.jpg"):
@@ -89,7 +140,7 @@ def _process_data_colmap_sfm(sdir: Path, nf_dir: Path, cfg: dict[str, Any]) -> P
 
     peak_thresh = str(rc.get("sift_peak_threshold", 0.001))
     max_features = str(rc.get("sift_max_features", 16384))
-    camera_model = str(rc.get("camera_model", "OPENCV"))
+    camera_model = str(rc.get("camera_model", "SIMPLE_RADIAL"))
     single_camera = "1" if bool(rc.get("single_camera", True)) else "0"
 
     extract = [
@@ -111,35 +162,66 @@ def _process_data_colmap_sfm(sdir: Path, nf_dir: Path, cfg: dict[str, Any]) -> P
     _run(extract)
 
     overlap = str(rc.get("sequential_overlap", 20))
-    min_inliers = str(rc.get("matching_min_inliers", 12))
+    ring_overlap = int(rc.get("ring_overlap", 8))
+    ring_tail_frac = float(rc.get("ring_tail_frac", 0.15))
+    min_inliers = str(rc.get("matching_min_inliers", 8))
+    max_ratio = str(rc.get("matching_max_ratio", 0.85))
     loop_det = bool(rc.get("loop_detection", True))
     loop_period = str(rc.get("loop_detection_period", 10))
     vocab_tree = str(rc.get("vocab_tree_path", "") or "").strip()
+    guided = "1" if bool(rc.get("matching_guided", True)) else "0"
+    match_method = resolve_matching_method(rc)
+    has_vocab = bool(loop_det and vocab_tree and Path(vocab_tree).exists())
 
-    seq_cmd = [
-        "colmap", "sequential_matcher",
-        "--database_path", str(db),
-        "--FeatureMatching.use_gpu", "1",
-        "--FeatureMatching.guided_matching", "1",
-        "--SequentialMatching.overlap", overlap,
-        "--SequentialMatching.quadratic_overlap", "1",
-        "--TwoViewGeometry.min_num_inliers", min_inliers,
-    ]
-    if loop_det and vocab_tree and Path(vocab_tree).exists():
-        seq_cmd += [
-            "--SequentialMatching.loop_detection", "1",
-            "--SequentialMatching.loop_detection_period", loop_period,
-            "--SequentialMatching.vocab_tree_path", vocab_tree,
+    # Select matching strategy: sequential_ring prevents 180-deg folding on symmetric turntable objects
+    # while running ~3-4x faster than exhaustive matching.
+    if match_method == "sequential_ring":
+        img_names = sorted(p.name for p in images.glob("frame_*.jpg"))
+        pairs_file = build_sequential_ring_pairs(
+            img_names,
+            overlap=ring_overlap,
+            tail_frac=ring_tail_frac,
+            out_path=colmap_dir / "ring_pairs.txt",
+        )
+        print(
+            f"[Step 3] Using sequential_ring matching (overlap={ring_overlap}, "
+            f"tail_frac={ring_tail_frac:.2f}) -> {pairs_file.name}"
+        )
+        _run([
+            "colmap", "matches_importer",
+            "--database_path", str(db),
+            "--match_list_path", str(pairs_file),
+            "--match_type", "pairs",
+            "--FeatureMatching.use_gpu", "1",
+            "--FeatureMatching.guided_matching", guided,
+            "--SiftMatching.max_ratio", max_ratio,
+            "--TwoViewGeometry.min_num_inliers", min_inliers,
+        ])
+    elif match_method == "sequential" or has_vocab:
+        seq_cmd = [
+            "colmap", "sequential_matcher",
+            "--database_path", str(db),
+            "--FeatureMatching.use_gpu", "1",
+            "--FeatureMatching.guided_matching", guided,
+            "--SiftMatching.max_ratio", max_ratio,
+            "--SequentialMatching.overlap", overlap,
+            "--SequentialMatching.quadratic_overlap", "1",
+            "--TwoViewGeometry.min_num_inliers", min_inliers,
         ]
-    _run(seq_cmd)
-
-    # Mandatory offline loop closure: exhaustive all-pairs matching guarantees final 20% <-> initial 20% closure
-    if loop_det or str(rc.get("matching_method", "exhaustive")).lower() == "exhaustive":
+        if has_vocab:
+            seq_cmd += [
+                "--SequentialMatching.loop_detection", "1",
+                "--SequentialMatching.loop_detection_period", loop_period,
+                "--SequentialMatching.vocab_tree_path", vocab_tree,
+            ]
+        _run(seq_cmd)
+    else:
         exh_cmd = [
             "colmap", "exhaustive_matcher",
             "--database_path", str(db),
             "--FeatureMatching.use_gpu", "1",
-            "--FeatureMatching.guided_matching", "1",
+            "--FeatureMatching.guided_matching", guided,
+            "--SiftMatching.max_ratio", max_ratio,
             "--TwoViewGeometry.min_num_inliers", min_inliers,
         ]
         _run(exh_cmd)
@@ -166,55 +248,60 @@ def _process_data(sdir: Path, cfg: dict[str, Any]) -> Path:
     return _process_data_colmap_sfm(sdir, nf_dir, cfg)
 
 
-def _check_poses(nf_dir: Path, sdir: Path, min_ratio: float, warn_collapse: bool = True) -> None:
+def _check_poses(
+    sample_name: str,
+    nf_dir: Path,
+    sdir: Path,
+    cfg: dict[str, Any],
+) -> TrajectoryDiagnostics | None:
+    rc = cfg["reconstruction"]
+    min_ratio = float(rc.get("min_pose_ratio", 0.5))
+    warn_collapse = bool(rc.get("warn_pose_collapse", True))
     tj = nf_dir / "transforms.json"
     n_all = len(list((sdir / "frames_sharp").glob("frame_*.jpg")))
 
-    positions = []
     if tj.exists():
         data = json.loads(tj.read_text(encoding="utf-8"))
-        frames = data.get("frames", [])
-        n_pose = len(frames)
-        for f in frames:
-            m = np.array(f.get("transform_matrix", []))
-            if m.shape == (4, 4):
-                positions.append(m[:3, 3])
+        n_pose = len(data.get("frames", []))
     else:
         sparse_0 = nf_dir / "colmap" / "sparse" / "0"
         n_pose = count_colmap_images(sparse_0)
-        positions = read_colmap_sparse_positions(sparse_0)
 
-    print(f"[Buoc 3] Dinh vi duoc {n_pose}/{n_all} anh")
+    print(f"[Step 3] Registered {n_pose}/{n_all} images")
     if n_pose / max(n_all, 1) < min_ratio:
         raise RuntimeError(
-            f"Chi dinh vi duoc {n_pose}/{n_all} anh (< {min_ratio:.0%}). "
-            "Dung lai: khong du du lieu de dung dense."
+            f"Only {n_pose}/{n_all} images registered (< {min_ratio:.0%}). "
+            "Stopping: insufficient SfM poses for dense reconstruction."
         )
 
-    if warn_collapse and len(positions) >= 5:
-        pos_arr = np.array(positions)
-        center = pos_arr.mean(axis=0)
-        centered = pos_arr - center
-        cov = np.cov(centered, rowvar=False)
-        w, v = np.linalg.eigh(cov)
-        p2d = centered @ v[:, 1:]
-        angles = np.arctan2(p2d[:, 1], p2d[:, 0]) * 180 / np.pi
-        radii = np.linalg.norm(p2d, axis=1)
+    pose_records = load_camera_pose_records(sample_name)
+    if len(pose_records) < 3:
+        return None
 
-        angle_span = float(angles.max() - angles.min())
-        r_mean = float(radii.mean())
-        r_std = float(radii.std())
-        r_var = r_std / max(r_mean, 1e-5)
+    diag = analyze_spherical_trajectory(
+        pose_records,
+        cfg_diag=rc.get("pose_diagnostics", {}),
+        cfg_adapt=cfg.get("adaptive", {}),
+    )
+    diag_path = paths.output_dir(sample_name) / "pose_diagnostics.json"
+    diag.save(diag_path)
 
-        print(f"  quy dao camera: goc quet={angle_span:.1f}° | ban kinh={r_mean:.2f} (std={r_std:.2f})")
-        if angle_span < 160.0 or r_var > 0.45:
-            print("\n" + "=" * 70)
-            print("  [CANH BAO SfM: NGUY CO POSE COLLAPSE / SONG BIEN]")
-            print(f"  - Camera chi bao phu {angle_span:.1f}° quanh vat the (can ~360°).")
-            print(f"  - Do bien thien ban kinh rat lon ({r_var:.0%}), camera bi keo lech.")
-            print("  => Voi vat the tron xoay/it texture (lo, coc, chai), cac camera de bi ket")
-            print("     vao 1 cung hep va chong cheo thanh nhieu lop vo (song bien).")
-            print("=" * 70 + "\n")
+    print(
+        f"  Camera trajectory: coverage={diag.theta_cov_deg:.1f} deg | "
+        f"max_gap={diag.max_angular_gap_deg:.1f} deg | "
+        f"elev_span={diag.elevation_span_deg:.1f} deg | "
+        f"profile={diag.radius_profile}"
+    )
+    if warn_collapse and diag.warnings:
+        print("  [SfM Pose Diagnostics Warnings]: " + ", ".join(diag.warnings))
+        if (n_pose / max(n_all, 1)) >= 0.80 and diag.theta_cov_deg < 180.0:
+            print(
+                "  [SfM Pose Folding Warning]: >=80% frames registered yet azimuth coverage is "
+                f"only {diag.theta_cov_deg:.1f} deg. This indicates pose collapse/folding "
+                "(e.g., symmetric opposite faces or static mirror reflections in turntable mode); "
+                "use matching_method=sequential_ring or capture in --mode orbit."
+            )
+    return diag
 
 
 def _attach_masks(nf_dir: Path, masks_dir: Path) -> None:
@@ -270,7 +357,110 @@ def _export_pointcloud(config_yml: Path, sample_name: str) -> Path:
     return out_ply
 
 
-def _dense_mvs(sdir: Path, nf_dir: Path, sample_name: str, cfg: dict[str, Any]) -> Path:
+def _count_ply_vertices(ply_path: Path) -> int:
+    """Fast header-only vertex count reader for binary/ASCII PLY files."""
+    if not ply_path.exists():
+        return 0
+    try:
+        with ply_path.open("rb") as f:
+            for _ in range(64):
+                line = f.readline()
+                if not line:
+                    break
+                text = line.decode("ascii", errors="ignore").strip()
+                if text.startswith("element vertex "):
+                    return int(text.split()[2])
+                if text == "end_header":
+                    break
+    except Exception:
+        pass
+    return 0
+
+
+def _filter_fused_ply_by_masks(
+    ply_path: Path,
+    sdir: Path,
+    min_consistency: float = 0.50,
+    max_views: int = 24,
+) -> tuple[int, int]:
+    """Enforce multi-view mask consistency on a fused MVS point cloud.
+
+    Projects 3D points into sampled calibrated views and removes points that project outside
+    the foreground mask in more than (1 - min_consistency) of visible views.
+    Returns (points_before, points_after).
+    """
+    if not ply_path.exists():
+        return 0, 0
+    try:
+        import open3d as o3d
+        from nckh_2.pipeline.completion.visibility import load_calibrated_views
+
+        views = load_calibrated_views(sdir)
+        if len(views) < 3:
+            n_cur = _count_ply_vertices(ply_path)
+            return n_cur, n_cur
+
+        pc = o3d.io.read_point_cloud(str(ply_path))
+        pts = np.asarray(pc.points, dtype=np.float64)
+        n_before = len(pts)
+        if n_before < 100:
+            return n_before, n_before
+
+        step = max(1, len(views) // max(int(max_views), 1))
+        sampled = views[::step]
+        inside_cnt = np.zeros(n_before, dtype=np.int32)
+        vis_cnt = np.zeros(n_before, dtype=np.int32)
+
+        for v in sampled:
+            if not v.mask_path.exists():
+                continue
+            m = cv2.imread(str(v.mask_path), cv2.IMREAD_GRAYSCALE)
+            if m is None:
+                continue
+            x_cam = (pts @ v.R.T) + v.t[None, :]
+            z = x_cam[:, 2]
+            ok = z > 1.0e-4
+            u = (v.K[0, 0] * x_cam[:, 0] / np.maximum(z, 1.0e-6)) + v.K[0, 2]
+            vv = (v.K[1, 1] * x_cam[:, 1] / np.maximum(z, 1.0e-6)) + v.K[1, 2]
+            hm, wm = m.shape[:2]
+            in_img = ok & (u >= 0.0) & (u < wm - 1.0) & (vv >= 0.0) & (vv < hm - 1.0)
+            if not np.any(in_img):
+                continue
+            vis_cnt[in_img] += 1
+            ui = u[in_img].astype(np.int32)
+            vi = vv[in_img].astype(np.int32)
+            in_m = m[vi, ui] > 127
+            idx = np.nonzero(in_img)[0][in_m]
+            inside_cnt[idx] += 1
+
+        has_vis = vis_cnt > 0
+        cons = np.where(has_vis, inside_cnt / np.maximum(vis_cnt, 1), 1.0)
+        keep = cons >= float(min_consistency)
+        n_after = int(np.sum(keep))
+        # Safety guard: if cameras/masks are grossly mismatched (<15% kept), do not wipe out the cloud
+        if n_after < max(200, int(0.15 * n_before)) or n_after == n_before:
+            return n_before, n_before
+
+        pc_clean = pc.select_by_index(np.nonzero(keep)[0])
+        o3d.io.write_point_cloud(str(ply_path), pc_clean)
+        print(
+            f"  [COLMAP MVS] Post-fusion mask filter (cons >= {min_consistency:.2f}, {len(sampled)} views): "
+            f"{n_before:,} -> {n_after:,} pts (-{n_before - n_after:,} background/support pts)"
+        )
+        return n_before, n_after
+    except Exception as err:
+        print(f"  [COLMAP MVS] Skipped post-fusion mask filter: {err}")
+        n_cur = _count_ply_vertices(ply_path)
+        return n_cur, n_cur
+
+
+def _dense_mvs(
+    sdir: Path,
+    nf_dir: Path,
+    sample_name: str,
+    cfg: dict[str, Any],
+    pose_diag: TrajectoryDiagnostics | None = None,
+) -> Path:
     rc = cfg["reconstruction"]
     dense = nf_dir / "dense"
     if dense.exists():
@@ -282,36 +472,51 @@ def _dense_mvs(sdir: Path, nf_dir: Path, sample_name: str, cfg: dict[str, Any]) 
         "--input_path", str(nf_dir / "colmap" / "sparse" / "0"),
         "--output_path", str(dense),
         "--output_type", "COLMAP",
-        "--max_image_size", str(rc.get("mvs_max_image_size", 1200)),
+        "--max_image_size", str(rc.get("mvs_max_image_size", 1080)),
     ])
 
-    geom = rc.get("mvs_geom_consistency", False)
+    geom = bool(rc.get("mvs_geom_consistency", True))
+    win_rad = int(rc.get("mvs_window_radius", 5))
+    win_step = int(rc.get("mvs_window_step", 2))
+    min_ncc = float(rc.get("mvs_filter_min_ncc", 0.05))
+    num_iters = int(rc.get("mvs_num_iterations", 3))
+    num_samples = int(rc.get("mvs_num_samples", 11))
+    max_img_sz = int(rc.get("mvs_max_image_size", 1080))
     try:
         _run([
             "colmap", "patch_match_stereo",
             "--workspace_path", str(dense),
             "--workspace_format", "COLMAP",
+            "--PatchMatchStereo.max_image_size", str(max_img_sz),
             "--PatchMatchStereo.geom_consistency", "true" if geom else "false",
+            "--PatchMatchStereo.window_radius", str(win_rad),
+            "--PatchMatchStereo.window_step", str(win_step),
+            "--PatchMatchStereo.num_iterations", str(num_iters),
+            "--PatchMatchStereo.num_samples", str(num_samples),
+            "--PatchMatchStereo.filter_min_ncc", str(min_ncc),
         ])
     except subprocess.CalledProcessError as err:
-        depth_maps = list((dense / "stereo" / "depth_maps").glob("*.photometric.bin"))
+        depth_maps = list((dense / "stereo" / "depth_maps").glob("*.bin"))
         if len(depth_maps) > 0:
-            print(f"  [COLMAP MVS] Da tao {len(depth_maps)} depth maps (bo qua ma loi exit {err.returncode})")
+            print(f"  [COLMAP MVS] Generated {len(depth_maps)} depth maps (continuing past exit {err.returncode})")
         else:
             raise
 
-    min_pixels = int(rc.get("mvs_min_num_pixels", 2))
-    max_reproj = float(rc.get("mvs_max_reproj_error", 2.5))
-    fuse = [
-        "colmap", "stereo_fusion",
-        "--workspace_path", str(dense),
-        "--workspace_format", "COLMAP",
-        "--input_type", "geometric" if geom else "photometric",
-        "--output_type", "PLY",
-        "--output_path", str(dense / "fused.ply"),
-        "--StereoFusion.min_num_pixels", str(min_pixels),
-        "--StereoFusion.max_reproj_error", str(max_reproj),
-    ]
+    min_pixels = int(rc.get("mvs_min_num_pixels", 3))
+    adaptive_min_px = bool(rc.get("mvs_adaptive_min_pixels", True))
+    sparse_refuse_pts = int(rc.get("mvs_sparse_refuse_points", 15000))
+    if adaptive_min_px and pose_diag is not None and min_pixels > 2:
+        if pose_diag.has_significant_gap or pose_diag.num_poses < 25:
+            print(
+                f"  [COLMAP MVS] Large angular gap ({pose_diag.max_angular_gap_deg:.1f} deg) or low pose count "
+                f"({pose_diag.num_poses}): adaptively relaxing StereoFusion.min_num_pixels {min_pixels} -> 2"
+            )
+            min_pixels = 2
+
+    max_reproj = float(rc.get("mvs_max_reproj_error", 2.0))
+    use_geom_input = geom and any((dense / "stereo" / "depth_maps").glob("*.geometric.bin"))
+
+    mask_dir: Path | None = None
     masks = sdir / "masks"
     if any(masks.glob("frame_*.png")):
         mask_dir = dense / "masks"
@@ -331,8 +536,47 @@ def _dense_mvs(sdir: Path, nf_dir: Path, sample_name: str, cfg: dict[str, Any]) 
             else:
                 shutil.copy(m_src, mask_dir / f"{img_p.name}.png")
                 shutil.copy(m_src, mask_dir / f"{img_p.stem}.png")
-        fuse += ["--StereoFusion.mask_path", str(mask_dir)]
-    _run(fuse)
+
+    def _run_fusion(m_px: int) -> int:
+        cmd = [
+            "colmap", "stereo_fusion",
+            "--workspace_path", str(dense),
+            "--workspace_format", "COLMAP",
+            "--input_type", "geometric" if use_geom_input else "photometric",
+            "--output_type", "PLY",
+            "--output_path", str(dense / "fused.ply"),
+            "--StereoFusion.min_num_pixels", str(m_px),
+            "--StereoFusion.max_reproj_error", str(max_reproj),
+        ]
+        if mask_dir is not None:
+            cmd += ["--StereoFusion.mask_path", str(mask_dir)]
+        _run(cmd)
+        return _count_ply_vertices(dense / "fused.ply")
+
+    n_fused = _run_fusion(min_pixels)
+    if adaptive_min_px and min_pixels > 2 and n_fused < sparse_refuse_pts:
+        print(
+            f"  [COLMAP MVS] Sparse fusion ({n_fused:,} < {sparse_refuse_pts:,} pts): "
+            "re-fusing with StereoFusion.min_num_pixels=2 to recover low-texture faces"
+        )
+        min_pixels = 2
+        n_fused = _run_fusion(min_pixels)
+
+    if bool(rc.get("mvs_post_mask_filter", True)) and mask_dir is not None:
+        mask_cons_thr = float(rc.get("mvs_mask_min_consistency", 0.50))
+        _, n_fused = _filter_fused_ply_by_masks(dense / "fused.ply", sdir, min_consistency=mask_cons_thr)
+
+    # Record fusion metadata into pose_diagnostics.json so Step 4 can adjust 2-view floater filtering
+    diag_path = paths.output_dir(sample_name) / "pose_diagnostics.json"
+    if diag_path.exists():
+        try:
+            d_obj = json.loads(diag_path.read_text(encoding="utf-8"))
+            d_obj["fusion_min_num_pixels_used"] = int(min_pixels)
+            d_obj["fusion_geom_consistency_used"] = bool(use_geom_input)
+            d_obj["fused_points"] = int(n_fused)
+            diag_path.write_text(json.dumps(d_obj, indent=2), encoding="utf-8")
+        except Exception:
+            pass
 
     out_ply = paths.output_dir(sample_name) / "point_cloud.ply"
     out_ply.parent.mkdir(parents=True, exist_ok=True)
@@ -349,24 +593,19 @@ def run(sample_name: str, cfg: dict[str, Any]) -> None:
         raise FileNotFoundError(f"Khong co mask trong {masks_dir}, chay Buoc 2 truoc.")
 
     nf_dir = _process_data(sdir, cfg)
-    _check_poses(
-        nf_dir,
-        sdir,
-        float(cfg["reconstruction"].get("min_pose_ratio", 0.5)),
-        bool(cfg["reconstruction"].get("warn_pose_collapse", True)),
-    )
+    pose_diag = _check_poses(sample_name, nf_dir, sdir, cfg)
 
     if cfg["reconstruction"].get("method", "splatfacto") == "colmap_mvs":
-        print("[Buoc 3] Dense reconstruction bang COLMAP MVS...")
-        out_ply = _dense_mvs(sdir, nf_dir, sample_name, cfg)
+        print("[Step 3] Dense reconstruction via COLMAP MVS...")
+        out_ply = _dense_mvs(sdir, nf_dir, sample_name, cfg, pose_diag=pose_diag)
     else:
-        print("[Buoc 3] Gan mask vao transforms.json...")
+        print("[Step 3] Attaching masks to transforms.json...")
         _attach_masks(nf_dir, masks_dir)
-        print("[Buoc 3] Train splatfacto...")
+        print("[Step 3] Training splatfacto...")
         config_yml = _train_splatfacto(nf_dir, sample_name)
-        print("[Buoc 3] Xuat point cloud...")
+        print("[Step 3] Exporting point cloud...")
         out_ply = _export_pointcloud(config_yml, sample_name)
-    print(f"[Buoc 3] Xong -> {out_ply}")
+    print(f"[Step 3] Done -> {out_ply}")
 
 
 class ReconstructStage:

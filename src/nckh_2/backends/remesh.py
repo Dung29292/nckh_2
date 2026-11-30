@@ -13,6 +13,8 @@ import numpy as np
 import open3d as o3d
 from scipy.spatial import cKDTree
 
+from nckh_2.backends.geometry import is_mesh_watertight
+
 
 @dataclasses.dataclass
 class RemeshStats:
@@ -66,6 +68,8 @@ def isotropic_remesh(
     has_colors = bool(mesh.has_vertex_colors() and len(mesh.vertex_colors) == n_v)
     cols_in = np.asarray(mesh.vertex_colors, dtype=np.float64) if has_colors else None
 
+    was_watertight = is_mesh_watertight(mesh)
+
     ms = pymeshlab.MeshSet()
     ms.add_mesh(pymeshlab.Mesh(vertex_matrix=verts_in, face_matrix=tris_in))
     ms.meshing_isotropic_explicit_remeshing(
@@ -74,13 +78,23 @@ def isotropic_remesh(
         targetlen=pymeshlab.PureValue(target_len),
         featuredeg=float(feature_angle_deg),
         checksurfdist=True,
-        maxsurfdist=pymeshlab.PureValue(max(0.5 * target_len, 1e-6)),
+        maxsurfdist=pymeshlab.PureValue(max(1.0 * target_len, 1e-6)),
         splitflag=True,
         collapseflag=True,
         swapflag=True,
         smoothflag=True,
         reprojectflag=True,
     )
+    if was_watertight:
+        ms.meshing_remove_duplicate_faces()
+        ms.meshing_remove_duplicate_vertices()
+        ms.meshing_remove_null_faces()
+        ms.meshing_repair_non_manifold_edges()
+        ms.meshing_repair_non_manifold_vertices()
+        ms.meshing_close_holes(maxholesize=200, refinehole=False)
+        ms.meshing_repair_non_manifold_edges()
+        ms.meshing_repair_non_manifold_vertices()
+        ms.meshing_close_holes(maxholesize=200, refinehole=False)
     res = ms.current_mesh()
     verts_out = np.asarray(res.vertex_matrix(), dtype=np.float64)
     tris_out = np.asarray(res.face_matrix(), dtype=np.int32)
@@ -88,6 +102,20 @@ def isotropic_remesh(
     out = o3d.geometry.TriangleMesh()
     out.vertices = o3d.utility.Vector3dVector(verts_out)
     out.triangles = o3d.utility.Vector3iVector(tris_out)
+    if not is_mesh_watertight(out):
+        out.remove_degenerate_triangles()
+        out.remove_duplicated_triangles()
+        out.remove_non_manifold_edges()
+        out.remove_unreferenced_vertices()
+    verts_out = np.asarray(out.vertices, dtype=np.float64)
+    tris_out = np.asarray(out.triangles, dtype=np.int32)
+
+    # If isotropic remesh broke a previously watertight mesh into an open/non-manifold mesh,
+    # fall back to the original watertight mesh rather than degrading 3D printability.
+    if was_watertight and not is_mesh_watertight(out):
+        return o3d.geometry.TriangleMesh(mesh), RemeshStats(
+            False, "reverted_to_preserve_watertightness", round(target_len, 6), n_v, n_v, n_t, n_t, 0.0, 0.0
+        )
 
     # Measure P95 geometric drift against input vertices & transfer vertex colors
     tree_in = cKDTree(verts_in)

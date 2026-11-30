@@ -29,9 +29,11 @@ from nckh_2.backends.geometry import (
     export_obj,
     extract_obj_mtl_headers,
     ground_mesh_z0,
+    is_mesh_watertight,
     make_watertight,
     peel_boundary_slivers,
     prune_excess_mesh_extrapolation,
+    repair_mesh_watertight_direct,
 )
 from nckh_2.backends.remesh import isotropic_remesh
 from nckh_2.backends.smoothing import (
@@ -242,17 +244,24 @@ def refine_mesh_with_report(
     stage_notes["align_mode"] = align_mode
 
     # --- PHA 5c: Lam sach topo theo ty le, tia ria bien & khu gai nhon ---
-    out, clean_stats = clean_mesh_global(
-        out,
-        min_component_tri_ratio=float(_opt(cfg, "cleanup", "min_component_tri_ratio", 0.005)),
-        min_component_area_ratio=float(_opt(cfg, "cleanup", "min_component_area_ratio", 0.002)),
-        min_component_triangles=int(_opt(cfg, "cleanup", "min_component_triangles", 15)),
-        remove_non_manifold=bool(_opt(cfg, "cleanup", "repair_non_manifold", False, ("remove_non_manifold",))),
-        orient_consistent=bool(_opt(cfg, "cleanup", "orient_consistent", False)),
-    )
+    # When the input mesh is already a single closed 2-manifold watertight solid AND isotropic
+    # remeshing is enabled, skip destructive triangle deletion (which punches micro-slits into
+    # Marching Cubes meshes) and let isotropic remeshing collapse slivers topologically instead.
+    remesh_will_run = bool(_opt(cfg, "remesh", "enable", False))
+    if diag_before.is_watertight and diag_before.num_components <= 1 and remesh_will_run:
+        clean_stats = {"components_before": diag_before.num_components, "components_removed": 0, "zero_area_tris_removed": 0}
+    else:
+        out, clean_stats = clean_mesh_global(
+            out,
+            min_component_tri_ratio=float(_opt(cfg, "cleanup", "min_component_tri_ratio", 0.005)),
+            min_component_area_ratio=float(_opt(cfg, "cleanup", "min_component_area_ratio", 0.002)),
+            min_component_triangles=int(_opt(cfg, "cleanup", "min_component_triangles", 15)),
+            remove_non_manifold=bool(_opt(cfg, "cleanup", "repair_non_manifold", False, ("remove_non_manifold",))),
+            orient_consistent=bool(_opt(cfg, "cleanup", "orient_consistent", False)),
+        )
     peeled = 0
     peel_ar = float(_opt(cfg, "cleanup", "peel_boundary_sliver_ar", 0.0))
-    if peel_ar > 0:
+    if peel_ar > 0 and not diag_before.is_watertight:
         out, peeled = peel_boundary_slivers(
             out,
             aspect_ratio_thr=peel_ar,
@@ -378,8 +387,20 @@ def refine_mesh_with_report(
     if bool(cfg.get("align_upright", False)) and len(out.vertices) > 0:
         out = ground_mesh_z0(out)
 
-    if diag_before.is_watertight and not out.is_watertight() and len(out.triangles) > 0:
-        out = make_watertight(out)
+    if not is_mesh_watertight(out) and len(out.triangles) > 0:
+        if diag_before.is_watertight:
+            out = repair_mesh_watertight_direct(out)
+        elif not out.has_triangle_uvs():
+            # Close residual micro-cracks / pinch vertices left after remeshing (<= 60 boundary edges)
+            # without ever bridging large genuine open borders.
+            t_chk = np.asarray(out.triangles, dtype=np.int32)
+            e_chk = np.vstack([np.sort(t_chk[:, [0, 1]], 1), np.sort(t_chk[:, [1, 2]], 1), np.sort(t_chk[:, [2, 0]], 1)])
+            _, c_chk = np.unique(e_chk[:, 0].astype(np.int64) * (len(out.vertices) + 1) + e_chk[:, 1], return_counts=True)
+            n_bnd_chk = int(np.sum(c_chk == 1))
+            if n_bnd_chk <= 60 and len(out.get_non_manifold_vertices()) <= 60:
+                src_v = np.asarray(out.vertices, dtype=np.float64)
+                src_c = np.asarray(out.vertex_colors, dtype=np.float64) if out.has_vertex_colors() and len(out.vertex_colors) == len(src_v) else None
+                out = repair_mesh_watertight_direct(out, pts_ref=src_v, colors_ref=src_c)
 
     _restore_attributes(out, v_colors, tri_uvs, mat_ids)
     out.compute_triangle_normals()

@@ -13,6 +13,8 @@ import matplotlib
 matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
+from nckh_2.backends.geometry import is_mesh_watertight
+
 
 def export_all_specification_figures(
     sample_name: str,
@@ -150,7 +152,7 @@ def export_all_specification_figures(
 
     ax5_1 = fig5.add_subplot(221, projection="3d")
     ax5_1.plot_trisurf(v_d[:, 0], v_d[:, 1], v_d[:, 2], triangles=t_d, color="lightgray", alpha=1.0, edgecolor="none", shade=True)
-    ax5_1.set_title(f"Blender Shaded 3D View (Watertight={mesh.is_watertight()}, {len(v_mesh):,} verts)")
+    ax5_1.set_title(f"Blender Shaded 3D View (Watertight={is_mesh_watertight(mesh)}, {len(v_mesh):,} verts)")
     ax5_1.view_init(elev=30, azim=-58)
     ax5_1.set_box_aspect([np.ptp(v_d[:, 0]), np.ptp(v_d[:, 1]), np.ptp(v_d[:, 2])])
 

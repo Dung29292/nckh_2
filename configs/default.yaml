@@ -6,6 +6,29 @@ numerical:
   svd_reg_eps: 1.0e-6           # Tikhonov ridge regularization for quadratic Monge MLS
   sdf_zero_tol: 1.0e-4          # Eq. (9): |s| <= sdf_zero_tol classified on zero-level surface
 
+adaptive:                       # Data-derived statistical parameters (Zero Hardcoded Constants)
+  alpha: 0.01                   # chi-square significance level (99% confidence)
+  k_min: 12
+  k_max: 48
+  k_radius_mult: 3.5
+  spacing_floor_mult: 0.5
+  gap_spacing_mult: 2.5
+  poisson_cell_spacing_mult: 3.5
+  poisson_depth_bounds: [6, 8]
+  vram_safety_frac: 0.70
+  mvs_bytes_per_pixel_est: 2400.0
+  mvs_size_bounds: [800, 1400]
+  huber_k: 1.345
+  bic_lambda: 1.0
+  shape_hint: "auto"
+  shape_hint_prior_bonus: 2.0
+  bic_min_region_points: 80
+  bic_angle_deg: 22.0
+  bic_prior_strength: 1.5
+  bic_cyl_min_inlier_ratio: 0.65
+  bic_plane_min_inlier_ratio: 0.65
+  bic_void_fill_max_ratio: 0.45
+
 surface_router:                 # Section 1 & 6: Automatic pre-fitting problem classification
   mode: "auto"                  # auto | freeform_object | architectural_planar | room_layout | topdown_object
   room_min_extent_m: 2.20       # scenes larger than this metric span with vertical walls -> architectural/room
@@ -26,20 +49,21 @@ record:
   mobile_fps: 60
   mobile_quality: 0.70
 
-preprocess:          # Buoc 1: Quality-driven keyframe selection (~90 sharp frames, 85-95 gate)
-  target_frames: 90             # Target ~90 equidistant sharp keyframes
-  oversample_factor: 2.5        # Oversample ~2.0x-2.5x (~200-225 candidates) along timeline
+preprocess:          # Buoc 1: Quality-driven keyframe selection (~65 sharp frames, ~5.5 deg/frame)
+  target_frames: 65             # Target ~65 equidistant sharp keyframes (balances speed & dense point coverage)
+  oversample_factor: 2.5        # Oversample ~2.0x-2.5x along timeline
   min_sharpness_score: 100.0    # Dynamic Laplacian variance threshold
   min_parallax_flow: 0.8        # Minimum optical flow (px at score_width) to skip static segments
-  max_frames_cap: 95            # Hard ceiling for [85, 95] gate and 6GB VRAM safety
-  candidate_pool_size: 225      # Over-sampled sharp candidate pool before temporal spread
+  max_frames_cap: 70            # Hard ceiling for 6GB VRAM safety & fast COLMAP matching
+  candidate_pool_size: 165      # Over-sampled sharp candidate pool before temporal spread
 
 blur_filter:         # Buoc 1: Loc mo, khu rung giat va khu nhieu ISO
   score_width: 480              # do rong frame de tinh nhanh do net & optical flow
+  analyze_stride: 0             # 0 = auto (stride 2 neu >400 frame, 3 neu >900 frame) tang toc Buoc 1 2.5-3x
   window: 5                     # cua so xet cuc bo
   min_ratio: 0.6                # nguong toi thieu theo trung vi do net
-  max_frames: 90                # dong bo voi preprocess.target_frames (~90)
-  save_max_side: 1920           # chieu dai toi da khi xuat anh
+  max_frames: 65                # dong bo voi preprocess.target_frames (~65)
+  save_max_side: 1600           # chieu dai toi da khi xuat anh (du cao cho MVS 1080px, giam I/O)
   jpg_quality: 95               # chat luong jpeg cao
   enable_shake_filter: true     # khu rung: phat hien va phat diem frame co gia toc dot ngot (jerk)
   jerk_penalty_strength: 1.0    # muc do phat rung giat
@@ -61,32 +85,66 @@ masking:             # Buoc 2
   sam2_config: "configs/sam2.1/sam2.1_hiera_t.yaml"
   sam2_checkpoint: models/sam2/sam2.1_hiera_tiny.pt
   dilate_px: 0                  # 0: khong dilate; tang 2-5 neu vat the co vien mong
+  fill_small_holes_max_area_frac: 0.015 # Fill only tiny pinholes <= 1.5% object area; preserve genuine through-holes
+  bridge_bottom_notch: false    # Do not bridge across through-holes or hollow bases
+  save_cutouts: false           # Skip cutout preview I/O (Step 3 does not use cutouts/)
+  min_box_area_frac: 0.02       # Ignore tiny detections < 2% of frame
+  max_box_area_frac: 0.72       # Reject giant background/support slabs > 72% of frame
+  preferred_max_area_frac: 0.42 # Smoothly penalize wide support surfaces (e.g. notebook/mat underneath) above 42% area
+  center_prior_sigma: 0.45      # Gaussian spatial center-prior width (normalized by half-diagonal)
+  enclosing_support_penalty: 0.55 # Penalty multiplier for a large box enclosing a smaller centered foreground object
+  keyframe_area_ratio_bounds: [0.45, 2.20] # Reject inconsistent keyframe boxes outside this area ratio vs consensus
+  keyframe_min_center_proximity: 0.45      # Max normalized center shift from consensus anchor box
+  diag_excessive_area_median: 0.50         # Warn if median mask covers > 50% of image
+  diag_excessive_area_max: 0.65            # Warn if any frame mask covers > 65% of image
+  diag_max_area_jump_ratio: 1.80           # Warn on sudden consecutive-frame mask area jumps
+  diag_max_aspect_jump_ratio: 1.80         # Warn on sudden consecutive-frame bounding-box aspect jumps
+  diag_min_consecutive_iou: 0.35           # Warn if consecutive mask IoU drops below 0.35
 
 reconstruction:
   method: colmap_mvs           # COLMAP Dense MVS (deterministic geometry + native normals)
   pose_method: colmap
   capture_mode: turntable
   sfm_mask_mode: auto          # auto (mask SfM in turntable, keep static bg for poses in orbit; ALWAYS mask Dense MVS) | always | never
-  camera_model: OPENCV         # Shared radial + tangential lens distortion model
+  camera_model: SIMPLE_RADIAL  # 4-param shared radial distortion (stable on masked turntable objects; avoids OPENCV overfitting)
   single_camera: true          # Enforce shared intrinsic matrix K across all frames
-  matching_method: exhaustive  # Sequential + loop closure + exhaustive all-pairs
-  sequential_overlap: 20       # Wide sequential window (18-20 frames)
+  matching_method: sequential_ring # sequential_ring prevents 180-deg symmetric folding in BOTH turntable and orbit videos (~4x faster than exhaustive)
+  sequential_overlap: 20       # Wide sequential window for sequential_matcher
+  ring_overlap: 10             # Sequential neighbor window for sequential_ring (~55 deg on 65 frames; bridges matte corners without 180-deg folding)
+  ring_tail_frac: 0.15         # Circular loop-closure fraction linking last 15% frames to first 15% frames
   loop_detection: true         # Mandatory loop closure (final 20% <-> initial 20%)
   loop_detection_period: 10    # Loop closure check period (10-12 frames)
   vocab_tree_path: ""          # Optional local COLMAP vocab tree .bin path (offline safe)
-  sift_peak_threshold: 0.001   # nguong loc dac trung SIFT (0.001 bat tron ven dac trung tren vat the it van/matte)
-  sift_max_features: 16384     # so dac trung toi da moi frame
-  matching_min_inliers: 12     # nguong dong thuan 2 goc nhin chong ghep sai / dual shell
+  sift_peak_threshold: 0.002   # Balanced SIFT threshold (avoids sensor-noise flooding on dark matte surfaces while keeping rich corners)
+  sift_max_features: 8192      # 8192 SIFT/anh (gap 2x mac dinh COLMAP, nhanh hon 4x so voi 16384)
+  matching_guided: true        # bat guided_matching de giu khop epipolar tren mat phang it van / turntable mask nho
+  matching_max_ratio: 0.80     # Standard Lowe ratio preventing 180-deg symmetric folding on boxes
+  matching_min_inliers: 12     # Strict two-view geometry inlier threshold preventing opposite-side folding
   mapper_min_num_matches: 12
   mapper_init_min_inliers: 25
-  mapper_abs_pose_min_inliers: 12
+  mapper_abs_pose_min_num_inliers: 12
   mapper_filter_max_reproj_error: 4.0
   min_pose_ratio: 0.5
   warn_pose_collapse: true     # canh bao khi quy dao camera bi ket/don cuc (gay ra song bien)
-  mvs_max_image_size: 1400     # Cap 1400-1600 px de giu peak VRAM < 5.5 GB
-  mvs_geom_consistency: false  # Photometric consistency + min 3 views (nhanh & an toan VRAM)
-  mvs_min_num_pixels: 3        # Toi thieu 3 goc nhin dong thuan (diet floater fins)
-  mvs_max_reproj_error: 2.0    # Nguong sai so chieu lai chat che hon cho MVS fusion
+  mvs_max_image_size: 1080     # 1080px: nhanh hon ~2x so voi 1400px ma van giu dam may diem day >150k pts
+  mvs_geom_consistency: true   # Lan truyen mat phang nghieng qua vach phang it van (box_01, box_67, book_01)
+  mvs_window_radius: 5         # Cua so 11x11 can bang giua do phu diem va toc do PatchMatch
+  mvs_window_step: 2           # Buoc nhay cua so PatchMatch (giu VRAM & toc do on dinh)
+  mvs_num_iterations: 3        # 3 vong PatchMatch (nhanh ~1.7x so voi mac dinh 5 vong ma van giu do net)
+  mvs_num_samples: 11          # 11 mau/vong (nhanh ~1.35x so voi mac dinh 15 mau)
+  mvs_filter_min_ncc: 0.08     # Balanced NCC threshold suppressing cottage-cheese noise on dark matte faces
+  mvs_min_num_pixels: 2        # With geom_consistency=true + post_mask_filter, 2 views retains dark lower walls without floaters
+  mvs_adaptive_min_pixels: true # Automatically relax min_num_pixels on sparse fusion / large gaps
+  mvs_sparse_refuse_points: 15000 # Re-run stereo_fusion with min_num_pixels=2 if first pass yields fewer points
+  mvs_max_reproj_error: 2.5    # Balanced reprojection threshold for geometric-consistent MVS fusion
+  mvs_post_mask_filter: true   # Enforce multi-view mask consistency after fusion to remove background/support bleed
+  mvs_mask_min_consistency: 0.65 # Require >= 65% visible-view mask consistency to strip silhouette edge fins
+  pose_diagnostics:
+    max_angular_gap_warn_deg: 60.0
+    multi_elevation_span_deg: 20.0
+    narrow_elevation_warn_deg: 8.0
+    smooth_radius_var_thr: 0.10
+    radial_local_window: 3
 
 mesh_export:         # Buoc 4 (Freeform Differential Pipeline: Eq. 6 MLS -> Eq. 12 Poisson -> Taubin)
   mesh_mode: poisson            # poisson (primary watertight mesher) | bpa | both
@@ -96,9 +154,9 @@ mesh_export:         # Buoc 4 (Freeform Differential Pipeline: Eq. 6 MLS -> Eq. 
   bpa_r1_mult: 1.2              # he so ban kinh lan cap 1
   bpa_r2_mult: 2.5              # he so ban kinh lan cap 2
   bpa_r3_mult: 5.0              # he so ban kinh lan cap 3
-  poisson_depth: 7              # Eq. (12) Delta chi = div V: Octree depth 7 (muot, khong gai nhon tren vat cong)
+  poisson_depth: 8              # Eq. (12) Delta chi = div V: Octree depth 8 preserves crisp ribs, handles, corners & thin edges
   poisson_scale: 1.1
-  poisson_point_weight: 2.0     # Can bang bam sat diem thuc & khu nhieu gai (2.0 cho vat cong muot)
+  poisson_point_weight: 4.0     # Crisp adherence to observed MVS relief details (lid recesses, handle, latches, spine)
   poisson_density_quantile: 0.05 # cat 5% dinh mat do thap nhat de chong bong bong ngoai suy
   poisson_density_trim_percentile: 0.0 # du phong theo % neu poisson_density_quantile = 0
   poisson_max_dist_frac: 0.05   # Cat bo moi phan luoi ngoai suy xa diem quan sat thuc > 5% duong cheo (chong loa ken)
@@ -109,6 +167,10 @@ mesh_export:         # Buoc 4 (Freeform Differential Pipeline: Eq. 6 MLS -> Eq. 
   stat_ratio: 0.9
   rad_nb: 16
   rad_radius_frac: 0.02
+  adaptive_ror_enable: true     # Tu noi ban kinh & nb_points ROR theo mat do diem thuc (tranh xoa 94% dam may thua)
+  adaptive_ror_spacing_mult: 4.0 # Ban kinh ROR toi thieu tinh theo boi so khoang cach diem s_bar
+  sparse_cloud_warn_points: 3000 # Nguong canh bao dam may diem thua va tu dong noi bo loc
+  min_viable_mesh_points: 300   # Nguong toi thieu de dung mesh tin cay (duoi nguong nay bao loi chan doan)
   cluster_eps_frac: 0.02        # ban kinh DBSCAN loc nhieu troi noi
   cluster_min_ratio: 0.10       # loai bo cum nho / floater tach roi khoi than vat the
   cluster_min_points: 40
@@ -119,31 +181,52 @@ mesh_export:         # Buoc 4 (Freeform Differential Pipeline: Eq. 6 MLS -> Eq. 
   normal_nn: 30
   normal_nn_local: 30
   orient_k: 15
-  normal_smooth_iter: 3         # lam muot truong phap tuyen k-NN (Bilateral) truoc khi dung Poisson
+  normal_smooth_iter: 2         # Bilateral normal smoothing (2x preserves crisp creases & lid ribs)
   normal_smooth_k: 25
-  normal_smooth_sigma_deg: 35.0 # 35 deg: can bang giua mat cong muot va canh goc 90 do
+  normal_smooth_sigma_deg: 24.0 # 24 deg: locks crisp 90-deg box ribs while flattening planar MVS ripple noise
 
   # --- Tien xu ly tiep dien vi phan cuc bo (Eq. 6: Local Quadratic Monge Patch MLS) ---
-  mls_iter: 2                   # so vong chieu MLS Monge bậc 2 z = c0 + c1*x + c2*y + c3*x^2 + c4*x*y + c5*y^2
+  mls_iter: 1                   # Single gentle quadratic Monge pass denoises micro-jitter without erasing lid grooves/ribs
   mls_polynomial_order: 2       # 2 = exact quadratic Monge paraboloid (Eq. 6); 1 = planar tangent
   mls_neighbors: 30             # k-NN lang gieng cuc bo
-  mls_radius_frac: 0.035        # ban kinh R tuong doi theo robust_diag (0 = chi gioi han theo k-NN)
-  mls_weight_bandwidth_frac: 0.020 # Gaussian kernel bandwidth h cho trong so cuc bo MLS
-  mls_alpha: 0.78               # he so chieu diem ve paraboloid tiep dien
-  mls_outlier_sigma: 3.0        # nguong MAD loai bo diem ngoai lai xa mat tiep dien
+  mls_radius_frac: 0.030        # ban kinh R tuong doi theo robust_diag (0 = chi gioi han theo k-NN)
+  mls_weight_bandwidth_frac: 0.018 # Gaussian kernel bandwidth h cho trong so cuc bo MLS
+  mls_alpha: 0.45               # Gentle projection preserving fine mechanical recesses, handles & edges
+  mls_outlier_sigma: 2.5        # Tight MAD outlier gate rejects local MVS bump spikes without losing surface density
   mls_recompute_normals: true   # cap nhat phap tuyen vi sai [-c1, -c2, 1] / sqrt(1 + c1^2 + c2^2)
   mls_chunk_size: 40000
 
   # --- Lam min Taubin bao toan the tich (Section 3.4: lambda > 0, mu < -lambda) ---
   smooth_type: "taubin"         # taubin (lam min khong teo the tich) hoac laplacian
-  smooth_iter: 12               # so chu ky hai buoc luan phien (10-15 iters)
-  smooth_lambda: 0.5            # buoc co nhe (lambda > 0)
-  smooth_mu: -0.53              # buoc phong doi khang (mu < -lambda) chong co rut the tich
+  smooth_iter: 3                # Gentle 3-cycle Taubin strips high-freq octree ripples without rounding edges
+  smooth_lambda: 0.35           # buoc co nhe (lambda > 0)
+  smooth_mu: -0.37              # buoc phong doi khang (mu < -lambda) chong co rut the tich
   polish_iter: 0                # 0: khong mai mon canh sac
 
   # true: tu dong cat phang day & bit kin 2D Delaunay/Ear-clipping thanh khoi 2-manifold watertight
   make_watertight: true
   planar_base_cap: true         # Object-agnostic planar base slicing & 2D polygon capping
+  solid_poisson_base_bc: true   # Inject smooth-footprint flat bottom & lower-skirt BC before direct Poisson
+  watertight_print_repair: true # Direct Poisson watertight repair (solid) & high-res Voxel-SDF (through-holes)
+  print_voxel_res: 230          # High-res voxel resolution for through-hole watertight solidification (wheel_01)
+  print_shell_frac: 0.0055      # Thin printable wall half-thickness (fraction of diag) for crisp spokes & rim
+  print_close_vox: 1.0          # O(N) EDT morphological closing radius (voxels) to seal micro-pinholes without bloating
+  print_smooth_sigma: 1.15      # Smooth SDF Gaussian filtering eliminating voxel staircasing on curved tires
+  bic_region_void_fill: true    # Bridge local MVS gaps on BIC-validated planar/cylindrical regions (solid objects)
+  occluded_bottom_preset_enable: false # Opt-in only (disabled by default): never use preset/online bottom templates on default path
+  preserve_holes: true          # Giu lo xuyen tam that (kiem dinh free-space & day vanh khuyen / da lo)
+  hole_min_area_frac: 0.02      # Ti le dien tich toi thieu vong trong / vong ngoai khi khong co mask chieu
+  hole_free_space_alpha: 0.01   # Muc y nghia thong ke kiem dinh free-space da goc nhin cho lo trong
+  hole_close_max_edges: 18      # Close small surface pinholes (<= 18 edges) on dark matte rims while preserving genuine through-holes
+  symmetry_completion_enable: true # Tu dong kiem dinh doi xung xoay C_n / guong bang ICP de bu vung bi khuat
+  symmetry_rotational_orders: [2, 3, 4, 6] # Cac bac doi xung xoay C_n ung vien quanh truc Z
+  symmetry_min_overlap: 0.72    # Accept single best tight symmetry (e.g. 92.5% mirror_X on wheel_01)
+  symmetry_max_shift_frac: 0.04 # Reject shifted ghost symmetries requiring ICP translation > 4% diag
+  symmetry_solid_max_p95_frac: 0.018 # Require tight P95 surface error <= 1.8% diag on solid objects (prevents mouse/box bumps)
+  symmetry_cascade_orthogonal: false # Disable second-pass cascade so misaligned C_n never doubles spokes/rims on top of mirror
+  symmetry_inlier_spacing_mult: 6.0 # Nguong inlier ICP theo boi so khoang cach diem s_bar
+  symmetry_gap_spacing_mult: 6.0 # Chi bom diem bu vao lo khuyet thuc su (tranh tao lop vo kep)
+  symmetry_max_added_ratio: 0.30 # Cap symmetry fill <= 30% of observed points to avoid clogging open spoke windows
   base_slice_frac: 0.06         # Cat sach 6% ria chan rang cua tiep giap ban xoay truoc khi bit day phang
   floor_snap_frac: 0.02
 
@@ -163,12 +246,13 @@ mesh_export:         # Buoc 4 (Freeform Differential Pipeline: Eq. 6 MLS -> Eq. 
   # --- Can thang dung (Z-up) & dat len mat san (Z=0) ---
   align_upright: true           # tu dong can thang truc Z-up, dua ve goc (0,0) va tiep dat sat san Z=0
 
-  # --- Bo sung be mat Visual Hull (CHI bat trong profile sharp_cad cho vat hop den khong van, TAT mac dinh de tranh chop tam giac duoi day) ---
-  visual_hull_surface_fill: false
-  visual_hull_res: 96
+  # --- Bo sung be mat Visual Hull (100% offline tu mask Buoc 2 + camera COLMAP, chi dien vung MVS trong hoan toan) ---
+  visual_hull_surface_fill: true
+  visual_hull_res: 80
   visual_hull_pad_frac: 0.06
-  visual_hull_consistency: 0.90 # 90% dong thuan da goc nhin (vua khit thanh hop that, khong phinh va khong loi mep nap)
-  visual_hull_gap_frac: 0.018   # chi dien diem Visual Hull tai lo khuyet MVS (xa diem MVS > 1.8% duong cheo)
+  visual_hull_consistency: 0.90 # 90% tight silhouette consensus avoids boxy lumps on curved objects
+  visual_hull_gap_frac: 0.030   # Fill MVS voids (> 3.0% diagonal from observed points)
+  visual_hull_min_cov_deg: 180.0 # Skip Visual Hull on partial-arc captures (< 180 deg) to avoid uncarved extruded slabs
   interpolation_fill:
     enable: false               # false: chi dung diem quan sat thuc, khong noi suy tuong ben gia tao
     use_visual_hull: true       # dung Mask Buoc 2 + Camera COLMAP lam bien chan ngoai
@@ -176,7 +260,7 @@ mesh_export:         # Buoc 4 (Freeform Differential Pipeline: Eq. 6 MLS -> Eq. 
     visual_hull_pad_frac: 0.25  # bien dem sat vat the
     visual_hull_consistency: 0.80 # ty le goc nhin dong thuan
     use_symmetry: false         # tat noi suy doi xung gia tao
-    symmetry_min_overlap: 0.72  # chi nhan mat phang doi xung neu ICP overlap >= 72%
+    symmetry_min_overlap: 0.75  # chi nhan mat phang doi xung neu ICP overlap >= 72%
     use_biharmonic: false       # tat noi suy biharmonic de tranh tao loa ken/flare
     virtual_view_size: 256      # do phan giai camera ao (nhanh ~2-3s, 0 VRAM)
     max_added_ratio: 0.60       # gioi han diem noi suy <= 60% diem thuc
@@ -214,7 +298,7 @@ completion:              # Hoan thien vung bi che lap theo Prompt + Anh Web (Dep
   visual_hull_pad_frac: 0.28
   visual_hull_consistency: 0.80
   use_symmetry: true            # tu dong noi suy doi xung (chi nhan neu ICP overlap >= symmetry_min_overlap)
-  symmetry_min_overlap: 0.72
+  symmetry_min_overlap: 0.75
   virtual_view_size: 320        # kich thuoc khung hinh camera ao de phat hien & lap lo che khuat
   inpaint_backend: "fast_guided" # fast_guided (0 VRAM) | diffusers (SD1.5 + ControlNet-Depth fp16)
   use_gsplat_consolidation: false # bat true de tinh chinh da goc nhin bang gsplat 2DGS/3DGS (~2.5 GB VRAM)
@@ -252,21 +336,21 @@ mesh_refine:             # Buoc 5: Pipeline tinh chinh, remesh & kiem dinh 6 mat
     spike_pull_strength: 0.85
   remesh:
     enable: true                    # chuan hoa mat do tam giac 6 mat bang PyMeshLab isotropic remeshing
-    target_edge_frac: 0.005         # do dai canh muc tieu = 0.5% duong cheo bbox_diag
+    target_edge_frac: 0.004         # 0.4% bbox_diag preserves crisp ribs, handles & fine contours
     iterations: 3
-    feature_angle_deg: 32.0         # 32 deg: khoa canh sac vat co khi dong thoi luot muot tren vat cong
+    feature_angle_deg: 28.0         # 28 deg: locks crisp mechanical/box creases while smoothing curved faces
     adaptive: true
     preserve_uvs: true              # tu dong bo qua remesh neu mesh co UV can giu
   smoothing:
-    mode: "hybrid"                  # hybrid | taubin | bilateral_normal | none
+    mode: "hybrid"                  # Curvature/crease-preserving hybrid (bilateral normal + gentle volume-preserving Taubin)
     batch_iters: 2                  # micro-batch kiem tra do troi
     max_batches: 5
-    max_drift_frac: 0.008           # gioi han do troi P95 <= 0.8% duong cheo (can bang khu nhieu & giu form)
+    max_drift_frac: 0.0035          # Tight P95 <= 0.35% diag drift budget prevents washing out fine details
     taubin_lambda: 0.35
     taubin_mu: -0.37
     bilateral_sigma_s_scale: 1.5
-    bilateral_sigma_r: 0.28
-    bilateral_anchor_weight: 0.08
+    bilateral_sigma_r: 0.22
+    bilateral_anchor_weight: 0.12
     bilateral_step_size: 0.85
   audit:
     enable_report: true             # xuat refine_audit/stage_metrics.json & before_after_6side_audit.png
