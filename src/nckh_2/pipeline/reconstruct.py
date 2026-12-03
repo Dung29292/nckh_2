@@ -27,6 +27,61 @@ from nckh_2.core import paths
 from nckh_2.core.types import SceneContext, StageResult
 
 
+def enhance_image_for_mvs(
+    bgr: np.ndarray,
+    clahe_clip: float = 2.0,
+    clahe_grid: int = 8,
+    unsharp_amount: float = 0.35,
+) -> np.ndarray:
+    """Apply geometry-safe photometric enhancement (Lab L-channel CLAHE + gentle unsharp mask).
+
+    Boosts local micro-contrast on low-texture white/black plastic surfaces so COLMAP SfM and
+    PatchMatch MVS find denser multi-view correspondences without hallucinating fake textures.
+    """
+    if bgr.ndim != 3 or bgr.shape[2] != 3:
+        return bgr
+    out = bgr
+    if float(clahe_clip) > 0.0:
+        grid = max(2, int(clahe_grid))
+        lab = cv2.cvtColor(out, cv2.COLOR_BGR2LAB)
+        l_ch, a_ch, b_ch = cv2.split(lab)
+        clahe = cv2.createCLAHE(clipLimit=float(clahe_clip), tileGridSize=(grid, grid))
+        l_enh = clahe.apply(l_ch)
+        out = cv2.cvtColor(cv2.merge([l_enh, a_ch, b_ch]), cv2.COLOR_LAB2BGR)
+    amt = float(unsharp_amount)
+    if amt > 0.0:
+        blurred = cv2.GaussianBlur(out, (0, 0), sigmaX=1.2)
+        out = cv2.addWeighted(out, 1.0 + amt, blurred, -amt, 0.0)
+    return out
+
+
+def _prepare_colmap_images(sdir: Path, nf_dir: Path, rc: dict[str, Any]) -> Path:
+    """Return image directory for COLMAP SfM/MVS, applying non-destructive enhance if enabled."""
+    src_dir = sdir / "frames_sharp"
+    if not bool(rc.get("enhance_enable", False)):
+        return src_dir
+    enh_dir = nf_dir / "colmap" / "images_enhanced"
+    enh_dir.mkdir(parents=True, exist_ok=True)
+    clip = float(rc.get("enhance_clahe_clip", 2.0))
+    grid = int(rc.get("enhance_clahe_grid", 8))
+    amt = float(rc.get("enhance_unsharp_amount", 0.35))
+    src_files = sorted(src_dir.glob("frame_*.jpg"))
+    existing = sorted(enh_dir.glob("frame_*.jpg"))
+    if len(existing) == len(src_files) and len(existing) > 0:
+        return enh_dir
+    for p in src_files:
+        img = cv2.imread(str(p))
+        if img is None:
+            continue
+        enh = enhance_image_for_mvs(img, clahe_clip=clip, clahe_grid=grid, unsharp_amount=amt)
+        cv2.imwrite(str(enh_dir / p.name), enh, [cv2.IMWRITE_JPEG_QUALITY, 95])
+    print(
+        f"[Step 3] Photometric enhance (Lab CLAHE clip={clip:.1f}, grid={grid}, unsharp={amt:.2f}) "
+        f"-> {len(src_files)} frames in {enh_dir.name}"
+    )
+    return enh_dir
+
+
 def build_sequential_ring_pairs(
     image_names: list[str],
     overlap: int = 8,
@@ -136,6 +191,8 @@ def _process_data_colmap_sfm(sdir: Path, nf_dir: Path, cfg: dict[str, Any]) -> P
     colmap_dir = nf_dir / "colmap"
     (colmap_dir / "sparse").mkdir(parents=True)
     db = colmap_dir / "database.db"
+    # Always use original sharp frames for SfM feature extraction; tile-based CLAHE shifts
+    # local contrast across viewpoints and destabilizes SIFT descriptors & camera poses.
     images = sdir / "frames_sharp"
 
     peak_thresh = str(rc.get("sift_peak_threshold", 0.001))
@@ -466,9 +523,10 @@ def _dense_mvs(
     if dense.exists():
         shutil.rmtree(dense)
 
+    mvs_images = _prepare_colmap_images(sdir, nf_dir, rc)
     _run([
         "colmap", "image_undistorter",
-        "--image_path", str(sdir / "frames_sharp"),
+        "--image_path", str(mvs_images),
         "--input_path", str(nf_dir / "colmap" / "sparse" / "0"),
         "--output_path", str(dense),
         "--output_type", "COLMAP",
@@ -566,6 +624,17 @@ def _dense_mvs(
         mask_cons_thr = float(rc.get("mvs_mask_min_consistency", 0.50))
         _, n_fused = _filter_fused_ply_by_masks(dense / "fused.ply", sdir, min_consistency=mask_cons_thr)
 
+    depth_fusion_stats = None
+    if bool(cfg.get("depth", {}).get("enable_mvs_void_fill", False)):
+        try:
+            from nckh_2.backends.depth_fusion import fuse_aligned_depth_voids
+
+            depth_fusion_stats = fuse_aligned_depth_voids(dense / "fused.ply", sdir, cfg=cfg)
+            if depth_fusion_stats.total_points_after > 0:
+                n_fused = int(depth_fusion_stats.total_points_after)
+        except Exception as err:
+            print(f"  [Depth Void-Fill] Skipped: {err}")
+
     # Record fusion metadata into pose_diagnostics.json so Step 4 can adjust 2-view floater filtering
     diag_path = paths.output_dir(sample_name) / "pose_diagnostics.json"
     if diag_path.exists():
@@ -574,6 +643,10 @@ def _dense_mvs(
             d_obj["fusion_min_num_pixels_used"] = int(min_pixels)
             d_obj["fusion_geom_consistency_used"] = bool(use_geom_input)
             d_obj["fused_points"] = int(n_fused)
+            if depth_fusion_stats is not None:
+                d_obj["depth_void_fill_points_added"] = int(depth_fusion_stats.depth_points_added)
+                d_obj["depth_void_fill_views_aligned"] = int(depth_fusion_stats.views_aligned)
+                d_obj["depth_void_fill_median_inlier_ratio"] = float(depth_fusion_stats.median_inlier_ratio)
             diag_path.write_text(json.dumps(d_obj, indent=2), encoding="utf-8")
         except Exception:
             pass

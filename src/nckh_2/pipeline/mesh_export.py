@@ -417,15 +417,52 @@ def _orient_normals(
         pc.orient_normals_towards_camera_location(camera_location=cam_centers[0])
         print("  dinh huong phap tuyen ve phia camera")
     elif len(cam_centers) >= 2:
-        _, idx = nn_query(cam_centers, pts)
-        view = cam_centers[idx] - pts
-        inward = np.einsum("ij,ij->i", norms, view) < 0
-        # Per-point camera-facing orientation prevents tangent-plane MST from flipping whole walls inward across holes
+        # Use inverse-square weighted top-K nearest cameras (chunked for low RAM) instead of
+        # a single nearest camera so grazing/low-elevation cameras cannot flip top or side
+        # normals inward and cause Screened Poisson mushroom bubbles / pinched creases.
+        cams = np.asarray(cam_centers, dtype=np.float64)
+        k_cam = min(len(cams), 12)
+        vis_field = np.empty_like(pts, dtype=np.float64)
+        chunk = 40000
+        for s_idx in range(0, n_pts, chunk):
+            e_idx = min(s_idx + chunk, n_pts)
+            p_blk = pts[s_idx:e_idx]
+            diff = cams[None, :, :] - p_blk[:, None, :]  # (B, M, 3)
+            dist = np.linalg.norm(diff, axis=2)          # (B, M)
+            if k_cam < len(cams):
+                top_idx = np.argpartition(dist, k_cam - 1, axis=1)[:, :k_cam]
+                rows = np.arange(len(p_blk))[:, None]
+                d_k = dist[rows, top_idx]
+                v_k = diff[rows, top_idx] / np.maximum(d_k[:, :, None], 1.0e-6)
+            else:
+                d_k = dist
+                v_k = diff / np.maximum(d_k[:, :, None], 1.0e-6)
+            w = 1.0 / np.maximum(d_k * d_k, 1.0e-4)
+            vis_field[s_idx:e_idx] = np.sum(w[:, :, None] * v_k, axis=1)
+
+        inward = np.einsum("ij,ij->i", norms, vis_field) < 0.0
         n_flip = int(inward.sum())
         if n_flip > 0:
             norms[inward] *= -1.0
-            pc.normals = o3d.utility.Vector3dVector(norms)
-        print(f"  dinh huong phap tuyen theo {len(cam_centers)} camera (lat {n_flip:,}/{n_pts:,})")
+
+        # 1-pass k-NN normal sign consensus removes isolated inverted normals on noisy seams
+        if n_pts >= 20:
+            try:
+                from scipy.spatial import cKDTree as _cKDTree
+
+                k_sig = min(15, n_pts)
+                _, nbr_idx = _cKDTree(pts).query(pts, k=k_sig, workers=-1)
+                mean_nbr_n = norms[nbr_idx].mean(axis=1)
+                disagree = np.einsum("ij,ij->i", norms, mean_nbr_n) < 0.0
+                n_cons_flip = int(disagree.sum())
+                if n_cons_flip > 0:
+                    norms[disagree] *= -1.0
+                    n_flip += n_cons_flip
+            except Exception:
+                pass
+
+        pc.normals = o3d.utility.Vector3dVector(norms)
+        print(f"  dinh huong phap tuyen theo {len(cams)} camera (top-{k_cam} weighted, lat {n_flip:,}/{n_pts:,})")
     else:
         view = pts - pts.mean(axis=0)
         inward = np.einsum("ij,ij->i", norms, view) < 0
@@ -1714,6 +1751,109 @@ def _denoise_verified_planar_faces(
     return pc
 
 
+def _filter_pre_poisson_stray_outliers(
+    pc: o3d.geometry.PointCloud,
+    diag: float,
+    e: dict[str, Any],
+    point_conf: np.ndarray | None = None,
+) -> tuple[o3d.geometry.PointCloud, np.ndarray | None]:
+    """Remove stray floating specks, orphaned nubs, and protruding micro-spikes right before Poisson.
+
+    Runs after Visual Hull, MLS Monge, Symmetry completion, and Bilateral Normal Smoothing so any
+    stray cluster introduced or orphaned during those stages is stripped cleanly without cutting
+    valid connected geometry (spokes, handles, or crisp 90-deg edges).
+    """
+    if not bool(e.get("pre_poisson_stray_filter", True)):
+        return pc, point_conf
+
+    pts = np.asarray(pc.points, dtype=np.float64)
+    n_start = len(pts)
+    if n_start < 200 or diag <= 1.0e-6:
+        return pc, point_conf
+
+    from scipy.spatial import cKDTree as _cKDTree
+
+    keep_idx = np.arange(n_start, dtype=np.int64)
+    cur = pc
+
+    # Compute robust median 1-NN spacing for scale-adaptive radius / DBSCAN thresholds
+    d_nn, _ = _cKDTree(pts).query(pts, k=min(4, n_start), workers=-1)
+    s_1nn = float(np.median(d_nn[:, 1])) if d_nn.ndim == 2 and d_nn.shape[1] > 1 else 0.004 * diag
+
+    # 1. Scale-floored statistical outlier removal: protects sparser Visual Hull / Symmetry
+    #    patches (~0.010-0.018*diag spacing) while stripping true sparse floating specks (>0.025*diag).
+    n_sor = n_ror = n_db = n_spk = 0
+    sor_ratio = float(e.get("pre_poisson_sor_std_ratio", 2.8))
+    if sor_ratio > 0.0 and len(cur.points) >= 100:
+        c_pts0 = np.asarray(cur.points, dtype=np.float64)
+        k_sor = min(16, len(c_pts0))
+        d_sor, _ = _cKDTree(c_pts0).query(c_pts0, k=k_sor, workers=-1)
+        mean_d = d_sor[:, 1:].mean(axis=1)
+        thr_sor = max(float(mean_d.mean()) + sor_ratio * float(mean_d.std()), 0.025 * diag)
+        ok_sor = mean_d <= thr_sor
+        if np.any(~ok_sor) and int(np.sum(ok_sor)) >= int(0.95 * len(c_pts0)):
+            n_sor = int(np.sum(~ok_sor))
+            sel = np.nonzero(ok_sor)[0]
+            keep_idx = keep_idx[sel]
+            cur = cur.select_by_index(sel)
+
+    # 2. Gentle radius outlier removal (strips isolated 1-3 pt stray specks, preserves sparser filled patches)
+    r_ror = min(max(5.0 * s_1nn, 0.020 * diag), 0.06 * diag)
+    if len(cur.points) >= 100:
+        cur_ror, ind_ror = cur.remove_radius_outlier(nb_points=4, radius=r_ror)
+        if len(ind_ror) >= int(0.95 * len(cur.points)):
+            n_ror = len(cur.points) - len(ind_ror)
+            keep_idx = keep_idx[np.asarray(ind_ror, dtype=np.int64)]
+            cur = cur_ror
+
+    # 3. Connected-component guard (drops ONLY tiny disconnected floating nubs < min_cluster_frac)
+    min_c_frac = float(e.get("pre_poisson_min_cluster_frac", 0.005))
+    eps_db = min(max(6.0 * s_1nn, 0.025 * diag), 0.055 * diag)
+    if len(cur.points) >= 200 and min_c_frac > 0.0:
+        labels = np.asarray(cur.cluster_dbscan(eps=eps_db, min_points=4, print_progress=False))
+        valid_lbl = labels >= 0
+        if np.any(valid_lbl):
+            uniq, counts = np.unique(labels[valid_lbl], return_counts=True)
+            min_cnt = max(20, int(round(min_c_frac * len(cur.points))))
+            kept_lbls = set(int(u) for u, c in zip(uniq, counts) if int(c) >= min_cnt)
+            if not kept_lbls:
+                kept_lbls = {int(uniq[int(np.argmax(counts))])}
+            c_mask = np.isin(labels, list(kept_lbls))
+            if int(np.sum(c_mask)) >= int(0.95 * len(cur.points)) and int(np.sum(c_mask)) < len(cur.points):
+                n_db = len(cur.points) - int(np.sum(c_mask))
+                sel = np.nonzero(c_mask)[0]
+                keep_idx = keep_idx[sel]
+                cur = cur.select_by_index(sel)
+
+    # 4. Local surface-plane & normal-deviation guard (strips sharp protruding stalks/pimples)
+    if cur.has_normals() and len(cur.normals) == len(cur.points) and len(cur.points) >= 100:
+        c_pts = np.asarray(cur.points, dtype=np.float64)
+        c_nrm = np.asarray(cur.normals, dtype=np.float64)
+        k_loc = min(25, len(c_pts))
+        _, nbr_i = _cKDTree(c_pts).query(c_pts, k=k_loc, workers=-1)
+        nbr_cent = c_pts[nbr_i].mean(axis=1)
+        nbr_nrm = c_nrm[nbr_i].mean(axis=1)
+        nbr_nl = np.linalg.norm(nbr_nrm, axis=1, keepdims=True)
+        nbr_nrm_u = nbr_nrm / np.maximum(nbr_nl, 1.0e-8)
+        plane_dev = np.abs(np.einsum("ij,ij->i", c_pts - nbr_cent, nbr_nrm_u))
+        n_agree = np.einsum("ij,ij->i", c_nrm, nbr_nrm_u)
+        bad_spike = (plane_dev > 0.025 * diag) & (n_agree < 0.25)
+        if np.any(bad_spike) and int(np.sum(~bad_spike)) >= int(0.97 * len(c_pts)):
+            n_spk = int(np.sum(bad_spike))
+            sel = np.nonzero(~bad_spike)[0]
+            keep_idx = keep_idx[sel]
+            cur = cur.select_by_index(sel)
+
+    n_removed = n_start - len(cur.points)
+    if n_removed > 0:
+        print(
+            f"  Pre-Poisson stray filter (sor=-{n_sor:,}, ror=-{n_ror:,}, dbscan=-{n_db:,}, spike=-{n_spk:,}): "
+            f"{n_start:,} -> {len(cur.points):,} pts (-{n_removed:,} stray/nub pts)"
+        )
+    out_conf = point_conf[keep_idx] if (point_conf is not None and len(point_conf) == n_start) else point_conf
+    return cur, out_conf
+
+
 def _inject_solid_base_boundary_condition(
     pc: o3d.geometry.PointCloud,
     diag: float,
@@ -1758,10 +1898,18 @@ def _inject_solid_base_boundary_condition(
     ix = np.clip(np.round((pts[:, 0] - xmin) / step).astype(int), 0, nx - 1)
     iy = np.clip(np.round((pts[:, 1] - ymin) / step).astype(int), 0, ny - 1)
 
-    occ = np.zeros((nx, ny), dtype=bool)
-    occ[ix, iy] = True
-    occ = binary_closing(occ, iterations=3)
-    occ = binary_fill_holes(occ)
+    occ_full = np.zeros((nx, ny), dtype=bool)
+    occ_full[ix, iy] = True
+    occ_full = binary_fill_holes(binary_closing(occ_full, iterations=3))
+
+    # Optional gentle perimeter inset (for tapered curved objects whose belly is wider than
+    # the base contact pad) avoids a protruding pedestal lip without chopping curved overhanging tails.
+    erode_iters = max(0, int(e.get("solid_base_erode_iters", 0)))
+    if erode_iters > 0:
+        occ_er = binary_erosion(occ_full, iterations=erode_iters)
+        occ = occ_er if int(np.sum(occ_er)) >= int(0.50 * int(np.sum(occ_full))) else occ_full
+    else:
+        occ = occ_full
     # Smooth the 2D footprint contour strongly (sigma=3.0) so overhanging bumps/latches
     # do not create corrugated vertical curtain ripples along the lower skirt.
     occ = gaussian_filter(occ.astype(np.float64), sigma=3.0) >= 0.5
@@ -2017,8 +2165,14 @@ def _apply_verified_symmetry_completion(
                 best_axis = ax_idx
                 best_stats = (g_ov, i_ov, p50_f, p95_f)
 
-    # Bilateral mirrors across X=cx or Y=cy evaluated in the SAME competition
-    rot_c_m = axis_cache[primary_circ_ax][0] if primary_circ_ax is not None else axis_cache[2][0]
+    # Bilateral mirrors across X=cx or Y=cy evaluated in the SAME competition.
+    # For non-circular objects, use the canonical bounding-box midpoint rather than a Kasa
+    # circle center (a missing corner bite biases circle fits away from the true mirror plane).
+    rot_c_m = (
+        axis_cache[primary_circ_ax][0]
+        if primary_circ_ax is not None
+        else 0.5 * (pts.min(axis=0) + pts.max(axis=0))
+    )
     in_m = circ_in_mask if (primary_circ_ax is not None and circ_has_in) else axis_cache[2][2]
     has_in_m = circ_has_in if (primary_circ_ax is not None and circ_has_in) else axis_cache[2][3]
     for m_ax in (0, 1):
@@ -2659,13 +2813,9 @@ def run(sample_name: str, cfg: dict[str, Any]) -> None:
     pc = _orient_normals(pc, cam_centers, diag, e)
     cam_centers = np.empty((0, 3), dtype=np.float64)  # Camera frame discarded after outward sign check
 
-    # 3b. Optional ICP-verified rotational/mirror completion strictly inside unobserved gaps
-    pc, point_conf = _apply_verified_symmetry_completion(pc, diag, e)
-
     mls_iter = int(e.get("mls_iter", 2))
     if mls_iter > 0:
         print("[Buoc 4] Lam muot MLS Monge point cloud...")
-        pts_pre_mls = np.asarray(pc.points, dtype=np.float64).copy()
         num_cfg = cfg.get("numerical", {})
         pc = mls_smooth_point_cloud(
             pc,
@@ -2680,9 +2830,10 @@ def run(sample_name: str, cfg: dict[str, Any]) -> None:
             recompute_normals=bool(e.get("mls_recompute_normals", True)),
             chunk_size=int(e.get("mls_chunk_size", 40000)),
         )
-        if point_conf is not None and len(point_conf) == len(pts_pre_mls) and len(pc.points) > 0:
-            _, nn_conf = nn_query(pts_pre_mls, np.asarray(pc.points, dtype=np.float64))
-            point_conf = point_conf[nn_conf]
+
+    # 3b. Optional ICP-verified rotational/mirror completion strictly inside unobserved gaps
+    #     (run after MLS outlier rejection so noisy floaters do not inflate P95 symmetry error)
+    pc, point_conf = _apply_verified_symmetry_completion(pc, diag, e)
 
     ns_iter = int(e.get("normal_smooth_iter", 3))
     if ns_iter > 0:
@@ -2693,6 +2844,9 @@ def run(sample_name: str, cfg: dict[str, Any]) -> None:
             k=int(e.get("normal_smooth_k", 25)),
             sigma_angle_deg=float(e.get("normal_smooth_sigma_deg", 45.0)),
         )
+
+    # 3c. Strip stray floating specks, orphaned nubs & sharp protruding spikes right before Poisson
+    pc, point_conf = _filter_pre_poisson_stray_outliers(pc, diag, e, point_conf=point_conf)
 
     o3d.io.write_point_cloud(str(clean_ply), pc)
     o3d.io.write_point_cloud(str(aligned_ply), pc)
@@ -2929,7 +3083,7 @@ def run(sample_name: str, cfg: dict[str, Any]) -> None:
 
     try:
         from nckh_2.evaluation import spec_figures
-        spec_figures.export_all_specification_figures(sample_name, out_dir, mesh, pc)
+        spec_figures.export_all_specification_figures(sample_name, out_dir, mesh, pc, cfg=cfg)
     except Exception as err:
         print(f"  [Canh bao] Xuat hinh thong so: {err}")
 

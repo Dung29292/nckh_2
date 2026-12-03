@@ -222,6 +222,64 @@ def estimate_vram_mvs_max_image_size(
     }
 
 
+def derive_depth_input_size(
+    cfg_depth: dict[str, Any],
+    free_bytes_override: float | None = None,
+) -> tuple[int, dict[str, float]]:
+    """Derive ViT-compatible monocular depth input resolution from measured free GPU VRAM.
+
+    Snaps the derived square side length to an exact multiple of ``patch_size`` (default 14 for
+    Depth Anything V2 ViT backbones) strictly within ``input_size_bounds``.
+    """
+    bounds = cfg_depth.get("input_size_bounds", [336, 518])
+    patch_size = max(int(cfg_depth.get("patch_size", 14)), 1)
+    lo_raw, hi_raw = int(bounds[0]), int(bounds[1])
+    lo_sz = max(patch_size, int(math.ceil(lo_raw / patch_size)) * patch_size)
+    hi_sz = max(lo_sz, int(math.floor(hi_raw / patch_size)) * patch_size)
+
+    budget_frac = float(np.clip(float(cfg_depth.get("vram_budget_frac", 0.20)), 0.05, 0.80))
+    precision = str(cfg_depth.get("precision", "fp16")).strip().lower()
+    # Empirical memory cost: base weights (~150 MB FP16 / ~300 MB FP32) + quadratic ViT attention activations
+    base_bytes = (160.0 if precision == "fp16" else 320.0) * (1024.0 ** 2)
+    bytes_per_px = float(cfg_depth.get("vram_bytes_per_pixel_est", 2200.0 if precision == "fp16" else 4400.0))
+
+    free_bytes = 0.0
+    total_bytes = 0.0
+    if free_bytes_override is not None:
+        free_bytes = max(0.0, float(free_bytes_override))
+        total_bytes = free_bytes
+    else:
+        try:
+            import torch
+            if torch.cuda.is_available():
+                free_b, total_b = torch.cuda.mem_get_info()
+                free_bytes = float(free_b)
+                total_bytes = float(total_b)
+        except Exception:
+            pass
+
+    if free_bytes <= 0.0:
+        # CPU fallback: pick the lower bound for responsive inference
+        return lo_sz, {
+            "free_vram_gb": 0.0,
+            "total_vram_gb": 0.0,
+            "budget_gb": 0.0,
+            "derived_input_size": float(lo_sz),
+        }
+
+    budget_bytes = free_bytes * budget_frac
+    avail_act_bytes = max(budget_bytes - base_bytes, 0.0)
+    est_side = math.sqrt(avail_act_bytes / max(bytes_per_px, 1.0)) if avail_act_bytes > 0.0 else float(lo_sz)
+    snapped = int(math.floor(est_side / patch_size) * patch_size)
+    derived = int(np.clip(snapped, lo_sz, hi_sz))
+    return derived, {
+        "free_vram_gb": round(free_bytes / (1024.0 ** 3), 3),
+        "total_vram_gb": round(total_bytes / (1024.0 ** 3), 3),
+        "budget_gb": round(budget_bytes / (1024.0 ** 3), 3),
+        "derived_input_size": float(derived),
+    }
+
+
 def compute_plane_mad_tolerance(
     signed_residuals: np.ndarray,
     alpha: float = 0.01,

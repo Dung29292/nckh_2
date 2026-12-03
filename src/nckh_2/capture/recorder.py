@@ -11,6 +11,7 @@ import numpy as np
 
 from nckh_2.core import paths
 from nckh_2.core.types import SampleMetadata
+from nckh_2.backends.depth_estimator import AsyncDepthWorker
 from nckh_2.capture.camera_io import (
     AsyncVideoWriter,
     finalize_recorded_video,
@@ -63,8 +64,37 @@ def record_video(name: str | None, cfg: dict[str, Any]) -> str | None:
     loop_idx = 0
 
     show_grid = True
+    depth_cfg = dict(cfg.get("depth", {}) or {})
+    show_depth = bool(depth_cfg.get("preview_enable", False))
+    depth_layout = str(depth_cfg.get("preview_layout", "pip")).strip().lower()
+    depth_worker: AsyncDepthWorker | None = None
     clicked_action: str | None = None
     button_hitboxes: dict[str, tuple[int, int, int, int]] = {}
+
+    def _set_depth_preview(enabled: bool) -> None:
+        nonlocal show_depth, depth_worker
+        if enabled:
+            if depth_worker is None:
+                try:
+                    depth_worker = AsyncDepthWorker(depth_cfg)
+                    depth_worker.start()
+                    show_depth = True
+                    print("Depth preview enabled (async CUDA FP16 worker).")
+                except Exception as exc:
+                    print(f"[Warning] Could not start depth preview: {exc}")
+                    depth_worker = None
+                    show_depth = False
+            else:
+                show_depth = True
+        else:
+            show_depth = False
+            if depth_worker is not None:
+                depth_worker.stop()
+                depth_worker = None
+                print("Depth preview disabled (VRAM released).")
+
+    if show_depth:
+        _set_depth_preview(True)
 
     def _on_mouse(event, x, y, _flags, _param):
         nonlocal clicked_action
@@ -82,7 +112,9 @@ def record_video(name: str | None, cfg: dict[str, Any]) -> str | None:
         else:
             print(f"Camera [{current_cam}] {w}x{h} @ {fps:.0f}fps.")
         has_mob = " (San sang)" if (mobile_cap is not None and mobile_cap.isOpened()) else ""
-        print(f"  Phim: [R] Quay/Dung  |  [M] Mobile QR{has_mob}  |  [X] Ngat Mobile  |  [C/0-3] Doi Cam  |  [G] Luoi 3D  |  [Q/ESC] Thoat")
+        print(
+            f"  Phim: [R] Quay/Dung  |  [D] Depth  |  [M] Mobile QR{has_mob}  |  [X] Ngat Mobile  |  [C/0-3] Doi Cam  |  [G] Luoi 3D  |  [Q/ESC] Thoat"
+        )
 
     def _disconnect_mobile() -> None:
         nonlocal mobile_cap, cap, current_cam, w, h, fps
@@ -225,6 +257,35 @@ def record_video(name: str | None, cfg: dict[str, Any]) -> str | None:
         canvas[y_off : y_off + sc_h, x_off : x_off + sc_w] = cv2.resize(disp_source, (sc_w, sc_h))
         cv2.rectangle(canvas, (x_off, y_off), (x_off + sc_w, y_off + sc_h), (40, 48, 64), 1)
 
+        depth_badge_txt = ""
+        if show_depth and depth_worker is not None and frame_ready and not (is_mob and not cap.has_frame):
+            if depth_worker.error_message:
+                print(f"[Warning] Depth worker error: {depth_worker.error_message}")
+                _set_depth_preview(False)
+            else:
+                target_cam_fps = max(float(fps), 15.0)
+                depth_worker.submit(frame, target_fps=target_cam_fps)
+                _, depth_vis, d_stats = depth_worker.get_latest()
+                if depth_vis is not None:
+                    if depth_layout == "side_by_side":
+                        half_w = max(1, sc_w // 2)
+                        canvas[y_off : y_off + sc_h, x_off : x_off + half_w] = cv2.resize(
+                            disp_source, (half_w, sc_h)
+                        )
+                        canvas[y_off : y_off + sc_h, x_off + half_w : x_off + sc_w] = cv2.resize(
+                            depth_vis, (sc_w - half_w, sc_h)
+                        )
+                    else:
+                        pip_w = max(120, int(sc_w * 0.28))
+                        pip_h = max(72, int(pip_w * dh / max(dw, 1)))
+                        pip_h = min(pip_h, max(60, sc_h - 24))
+                        px1 = x_off + sc_w - pip_w - 10
+                        py1 = y_off + sc_h - pip_h - 10
+                        canvas[py1 : py1 + pip_h, px1 : px1 + pip_w] = cv2.resize(depth_vis, (pip_w, pip_h))
+                        cv2.rectangle(canvas, (px1, py1), (px1 + pip_w, py1 + pip_h), (96, 165, 250), 1)
+                if d_stats.frames_processed > 0:
+                    depth_badge_txt = f" | Depth {d_stats.infer_ms:.1f}ms S{d_stats.frame_stride}"
+
         if show_grid and frame_ready and not (is_mob and not cap.has_frame):
             gx1 = x_off + sc_w // 3
             gx2 = x_off + (2 * sc_w) // 3
@@ -249,7 +310,7 @@ def record_video(name: str | None, cfg: dict[str, Any]) -> str | None:
 
         elapsed = (time.time() - t0) if writer is not None else 0.0
         cur_fps = (recorded_frames / elapsed) if elapsed > 0.5 else fps
-        info_txt = f"{w}x{h} | {cur_fps:.1f} FPS"
+        info_txt = f"{w}x{h} | {cur_fps:.1f} FPS{depth_badge_txt}"
         cv2.putText(canvas, info_txt, (200, 26), cv2.FONT_HERSHEY_SIMPLEX, 0.52, (148, 163, 184), 1)
 
         if writer is not None:
@@ -277,6 +338,7 @@ def record_video(name: str | None, cfg: dict[str, Any]) -> str | None:
 
         buttons_def = [
             ("REC", "DUNG QUAY (R)" if writer is not None else "QUAY VIDEO (R)", (239, 68, 68) if writer is not None else (37, 99, 235)),
+            ("DEPTH", "DEPTH: ON (D)" if show_depth else "DEPTH: OFF (D)", (21, 128, 61) if show_depth else (51, 65, 85)),
             ("CAM", "DOI CAM (C)", (51, 65, 85)),
             mob_btn,
             ("GRID", "LUOI: ON (G)" if show_grid else "LUOI: OFF (G)", (51, 65, 85)),
@@ -305,6 +367,7 @@ def record_video(name: str | None, cfg: dict[str, Any]) -> str | None:
         clicked_action = None
 
         trigger_record = key_trigger_record or (action == "REC") or key in (ord("r"), ord("R"))
+        trigger_depth = (action == "DEPTH") or key in (ord("d"), ord("D"))
         trigger_grid = (action == "GRID") or key in (ord("g"), ord("G"))
         trigger_mobile = (action == "MOBILE") or (writer is None and key in (ord("m"), ord("M")))
         trigger_disconnect = (action == "DISCONNECT_MOBILE") or (writer is None and key in (ord("x"), ord("X")))
@@ -313,6 +376,8 @@ def record_video(name: str | None, cfg: dict[str, Any]) -> str | None:
 
         if trigger_grid:
             show_grid = not show_grid
+        elif trigger_depth:
+            _set_depth_preview(not show_depth)
         elif trigger_disconnect:
             _disconnect_mobile()
         elif trigger_record:
@@ -390,6 +455,10 @@ def record_video(name: str | None, cfg: dict[str, Any]) -> str | None:
             temp_video_path, video_path, actual_written, time.time() - t0, fps, (w, h)
         )
         saved = True
+
+    if depth_worker is not None:
+        depth_worker.stop()
+        depth_worker = None
 
     if mobile_cap is not None:
         try:

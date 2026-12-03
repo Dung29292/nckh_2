@@ -7,6 +7,8 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Any
+import cv2
 import numpy as np
 import open3d as o3d
 import matplotlib
@@ -14,6 +16,167 @@ matplotlib.use("Agg")
 import matplotlib.pyplot as plt
 
 from nckh_2.backends.geometry import is_mesh_watertight
+from nckh_2.core import paths
+
+
+def export_depth_distance_figure(
+    sample_name: str,
+    out_dir: Path,
+    cfg: dict[str, Any] | None = None,
+) -> Path | None:
+    """Export Figure 6 visualizing offline monocular RGB depth distance processing.
+
+    Generates a 2x2 diagnostic figure (`figure6_depth_distance_analysis.png`) showing:
+      1. Representative RGB keyframe with foreground mask contour (when available).
+      2. Relative depth heatmap (`0.0 = Far` -> `1.0 = Near`, `inferno` colormap + colorbar).
+      3. Masked foreground depth profile isolating object distance from background.
+      4. Foreground vs. background depth distribution histogram with contrast metrics.
+
+    Uses cached `depth_maps/*.npy` if already exported in Step 2; otherwise runs
+    `OfflineDepthEstimator` on the representative keyframe and immediately unloads VRAM.
+    """
+    sdir = paths.sample_dir(sample_name)
+    frames_dir = sdir / "frames_sharp"
+    if not frames_dir.exists():
+        return None
+    frames = sorted(frames_dir.glob("frame_*.jpg"))
+    if not frames:
+        return None
+
+    # Pick a representative mid-sequence keyframe (usually well-framed & sharp)
+    rep_path = frames[len(frames) // 2]
+    bgr = cv2.imread(str(rep_path), cv2.IMREAD_COLOR)
+    if bgr is None:
+        return None
+    rgb = cv2.cvtColor(bgr, cv2.COLOR_BGR2RGB)
+    h_img, w_img = rgb.shape[:2]
+
+    # Load optional foreground mask from Step 2
+    mask_path = sdir / "masks" / f"{rep_path.stem}.png"
+    fg_mask: np.ndarray | None = None
+    if mask_path.exists():
+        m_raw = cv2.imread(str(mask_path), cv2.IMREAD_GRAYSCALE)
+        if m_raw is not None:
+            if m_raw.shape[:2] != (h_img, w_img):
+                m_raw = cv2.resize(m_raw, (w_img, h_img), interpolation=cv2.INTER_NEAREST)
+            fg_mask = m_raw > 127
+
+    # Reuse cached depth map from Step 2 if present, otherwise run offline estimator
+    depth_norm: np.ndarray | None = None
+    infer_ms: float | None = None
+    input_res: int | None = None
+    cached_npy = sdir / "depth_maps" / f"{rep_path.stem}.npy"
+    if cached_npy.exists():
+        try:
+            d_loaded = np.load(str(cached_npy)).astype(np.float32)
+            if d_loaded.shape[:2] != (h_img, w_img):
+                d_loaded = cv2.resize(d_loaded, (w_img, h_img), interpolation=cv2.INTER_LINEAR)
+            depth_norm = np.clip(d_loaded, 0.0, 1.0)
+        except Exception:
+            depth_norm = None
+
+    if depth_norm is None:
+        try:
+            from nckh_2.backends.depth_estimator import OfflineDepthEstimator, normalize_depth_map
+
+            depth_cfg = (cfg or {}).get("depth", {}) if isinstance(cfg, dict) else {}
+            model_dir = paths.ROOT / str(depth_cfg.get("model_dir", "models/depth_anything_v2"))
+            if not model_dir.exists():
+                return None
+            est = OfflineDepthEstimator(depth_cfg)
+            try:
+                import time
+
+                t0 = time.perf_counter()
+                depth_raw = est.predict(bgr)
+                infer_ms = (time.perf_counter() - t0) * 1000.0
+                depth_norm = normalize_depth_map(depth_raw)
+                input_res = int(getattr(est, "input_size", 0) or 0) or None
+            finally:
+                est.unload()
+        except Exception as exc:
+            print(f"  [Figure 6] Skipped depth distance figure: {exc}")
+            return None
+
+    fig6, axs = plt.subplots(2, 2, figsize=(15, 10))
+    fig6.suptitle(
+        f"Monocular RGB Depth Distance Analysis — {sample_name} ({rep_path.name})",
+        fontsize=13,
+        fontweight="bold",
+    )
+
+    # Panel 1: RGB + foreground mask contour
+    rgb_vis = rgb.copy()
+    if fg_mask is not None and np.any(fg_mask):
+        contours, _ = cv2.findContours(fg_mask.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_SIMPLE)
+        cv2.drawContours(rgb_vis, contours, -1, (0, 255, 120), max(2, min(h_img, w_img) // 250))
+    axs[0, 0].imshow(rgb_vis)
+    axs[0, 0].set_title(
+        "1. Input RGB Keyframe + Foreground Mask Contour"
+        if fg_mask is not None
+        else "1. Input RGB Keyframe"
+    )
+    axs[0, 0].axis("off")
+
+    # Panel 2: Full relative depth heatmap (Near = bright yellow, Far = dark purple)
+    im_full = axs[0, 1].imshow(depth_norm, cmap="inferno", vmin=0.0, vmax=1.0)
+    meta_str = ""
+    if infer_ms is not None and input_res is not None:
+        meta_str = f" ({input_res}px, {infer_ms:.1f} ms)"
+    axs[0, 1].set_title(f"2. Relative Depth Heatmap (Near=1.0, Far=0.0){meta_str}")
+    axs[0, 1].axis("off")
+    cbar1 = fig6.colorbar(im_full, ax=axs[0, 1], fraction=0.046, pad=0.04)
+    cbar1.set_label("Normalized Proximity (0=Far, 1=Near)")
+
+    # Panel 3: Masked object depth isolation
+    if fg_mask is not None and np.any(fg_mask):
+        masked_depth = np.ma.masked_where(~fg_mask, depth_norm)
+        cmap_obj = plt.get_cmap("inferno").copy()
+        cmap_obj.set_bad(color="#181820")
+        im_obj = axs[1, 0].imshow(masked_depth, cmap=cmap_obj, vmin=0.0, vmax=1.0)
+        fg_vals = depth_norm[fg_mask]
+        bg_vals = depth_norm[~fg_mask]
+        fg_med = float(np.median(fg_vals))
+        bg_med = float(np.median(bg_vals)) if bg_vals.size > 0 else 0.0
+        delta = fg_med - bg_med
+        axs[1, 0].set_title(
+            f"3. Isolated Object Depth (FG med={fg_med:.3f}, BG med={bg_med:.3f}, Δ={delta:+.3f})"
+        )
+        cbar2 = fig6.colorbar(im_obj, ax=axs[1, 0], fraction=0.046, pad=0.04)
+        cbar2.set_label("Object Proximity")
+    else:
+        im_obj = axs[1, 0].imshow(depth_norm, cmap="turbo", vmin=0.0, vmax=1.0)
+        axs[1, 0].set_title("3. Relative Depth Contour View (Turbo)")
+        fig6.colorbar(im_obj, ax=axs[1, 0], fraction=0.046, pad=0.04)
+    axs[1, 0].axis("off")
+
+    # Panel 4: Foreground vs Background depth distance distribution histogram
+    ax_h = axs[1, 1]
+    bins = np.linspace(0.0, 1.0, 51)
+    if fg_mask is not None and np.any(fg_mask) and np.any(~fg_mask):
+        fg_vals = depth_norm[fg_mask]
+        bg_vals = depth_norm[~fg_mask]
+        ax_h.hist(bg_vals, bins=bins, density=True, alpha=0.55, color="#4c6ef5", label=f"Background (med={np.median(bg_vals):.3f})")
+        ax_h.hist(fg_vals, bins=bins, density=True, alpha=0.70, color="#fd7e14", label=f"Object FG (med={np.median(fg_vals):.3f})")
+        ax_h.axvline(float(np.median(bg_vals)), color="#364fc7", linestyle="--", linewidth=1.6)
+        ax_h.axvline(float(np.median(fg_vals)), color="#d9480f", linestyle="--", linewidth=1.6)
+        ax_h.legend(loc="upper left", frameon=True)
+        ax_h.set_title("4. Depth Distance Separation (Object vs. Background)")
+    else:
+        ax_h.hist(depth_norm.ravel(), bins=bins, density=True, alpha=0.75, color="#fd7e14", label="All pixels")
+        ax_h.axvline(float(np.median(depth_norm)), color="#d9480f", linestyle="--", linewidth=1.6)
+        ax_h.legend(loc="upper left", frameon=True)
+        ax_h.set_title("4. Normalized Depth Distribution")
+    ax_h.set_xlabel("Normalized Relative Proximity (0.0 = Far, 1.0 = Near)")
+    ax_h.set_ylabel("Probability Density")
+    ax_h.grid(True, linestyle="--", alpha=0.35)
+
+    plt.tight_layout()
+    out_path = out_dir / "figure6_depth_distance_analysis.png"
+    fig6.savefig(str(out_path), dpi=160)
+    plt.close(fig6)
+    print(f"  -> Saved Figure 6: {out_path.name}")
+    return out_path
 
 
 def export_all_specification_figures(
@@ -21,9 +184,10 @@ def export_all_specification_figures(
     out_dir: Path,
     mesh: o3d.geometry.TriangleMesh,
     pc: o3d.geometry.PointCloud,
+    cfg: dict[str, Any] | None = None,
 ) -> None:
-    """Xuat tu dong 4 hinh thong so (Hinh 2, 3, 4, 5) vao thu muc output cua vat the."""
-    print(f"[Thong so 3D] Dang tao 4 hinh thong so ky thuat cho {sample_name}...")
+    """Export technical specification figures (Figures 2-6) into the sample output directory."""
+    print(f"[Thong so 3D] Dang tao cac hinh thong so ky thuat cho {sample_name}...")
     v_mesh = np.asarray(mesh.vertices)
     c_mesh = np.asarray(mesh.vertex_colors) if mesh.has_vertex_colors() and len(mesh.vertex_colors) == len(v_mesh) else None
     if c_mesh is not None:
@@ -178,3 +342,8 @@ def export_all_specification_figures(
     fig5.savefig(str(out_dir / "figure5_technical_verification.png"), dpi=160)
     plt.close(fig5)
     print("  -> Saved Figure 5: figure5_technical_verification.png")
+
+    # -------------------------------------------------------------------------
+    # FIGURE 6: MONOCULAR RGB DEPTH DISTANCE ANALYSIS
+    # -------------------------------------------------------------------------
+    export_depth_distance_figure(sample_name, out_dir, cfg=cfg)

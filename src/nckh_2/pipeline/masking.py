@@ -55,6 +55,8 @@ def score_detection_candidates(
     scores: list[float] | np.ndarray,
     img_size: tuple[int, int],
     cfg_m: dict[str, Any] | None = None,
+    depth_map: np.ndarray | None = None,
+    depth_weight: float = 0.0,
 ) -> list[tuple[float, list[float], float]]:
     """Rank candidate detections using confidence, camera-center prior, and support-surface suppression.
 
@@ -109,6 +111,12 @@ def score_detection_candidates(
             area_w *= 0.75
 
         base_adj = s * (0.35 + 0.65 * center_w) * area_w
+        if depth_map is not None and float(depth_weight) > 0.0:
+            from nckh_2.backends.depth_estimator import compute_depth_foreground_contrast
+
+            contrast = compute_depth_foreground_contrast(depth_map, bx)
+            depth_mult = float(np.clip(1.0 + float(depth_weight) * contrast, 0.50, 1.50))
+            base_adj *= depth_mult
         valid.append((base_adj, bx, s, area_frac, dist_center))
 
     if not valid:
@@ -286,7 +294,14 @@ def compute_mask_diagnostics(
     }
 
 
-def _detect_box(frames_dir: Path, frame_files: list[str], cfg_m: dict[str, Any], device: str):
+def _detect_box(
+    frames_dir: Path,
+    frame_files: list[str],
+    cfg_m: dict[str, Any],
+    device: str,
+    keyframe_depths: dict[int, np.ndarray] | None = None,
+    depth_weight: float = 0.0,
+):
     dino_dir = paths.resolve_project_path(cfg_m.get("dino_dir", "models/grounding_dino"))
     try:
         processor = AutoProcessor.from_pretrained(cfg_m["dino_model_id"], cache_dir=dino_dir, local_files_only=True)
@@ -352,6 +367,8 @@ def _detect_box(frames_dir: Path, frame_files: list[str], cfg_m: dict[str, Any],
                 [float(s) for s in result["scores"]],
                 (w_img, h_img),
                 cfg_m=cfg_m,
+                depth_map=keyframe_depths.get(int(i)) if keyframe_depths else None,
+                depth_weight=depth_weight,
             )
             if not ranked:
                 continue
@@ -486,7 +503,54 @@ def run(sample_name: str, cfg: dict[str, Any]) -> None:
     if not frame_files:
         raise FileNotFoundError(f"Khong co frame trong {frames_dir}, chay Buoc 1 truoc.")
 
-    anchor_idx, box, raw_box, keyframe_boxes = _detect_box(frames_dir, frame_files, m, device)
+    depth_cfg = dict(cfg.get("depth", {}) or {})
+    use_depth_prior = bool(depth_cfg.get("enable_masking_prior", False))
+    export_depth_kf = bool(depth_cfg.get("export_keyframes", False))
+    depth_weight = float(depth_cfg.get("masking_prior_weight", 0.25)) if use_depth_prior else 0.0
+    keyframe_depths: dict[int, np.ndarray] = {}
+
+    if use_depth_prior or export_depth_kf:
+        from nckh_2.backends.depth_estimator import OfflineDepthEstimator, has_local_depth_weights
+
+        if has_local_depth_weights(depth_cfg):
+            n_f = len(frame_files)
+            k_det = min(max(int(m.get("detect_frames", 6)), 4), n_f)
+            kf_idxs = np.linspace(0, n_f - 1, k_det).round().astype(int)
+            target_idxs = list(range(n_f)) if export_depth_kf else [int(i) for i in kf_idxs]
+            depth_dir = sdir / "depth_maps"
+            if export_depth_kf:
+                depth_dir.mkdir(exist_ok=True)
+            est = OfflineDepthEstimator(depth_cfg, device=device)
+            try:
+                est.load()
+                print(
+                    f"[Step 2] Running offline FP16 depth prior on {len(target_idxs)} frames "
+                    f"(input_size={est.input_size})..."
+                )
+                kf_set = {int(i) for i in kf_idxs}
+                for f_idx in target_idxs:
+                    bgr = cv2.imread(str(frames_dir / frame_files[f_idx]))
+                    if bgr is None:
+                        continue
+                    d_norm = est.predict(bgr)
+                    if use_depth_prior and f_idx in kf_set:
+                        keyframe_depths[f_idx] = d_norm
+                    if export_depth_kf:
+                        np.save(str(depth_dir / frame_files[f_idx].replace(".jpg", ".npy")), d_norm)
+            finally:
+                # Always release 100% of depth VRAM before loading Grounding DINO + SAM 2
+                est.unload()
+        else:
+            print("[Step 2] Skipping depth prior: local offline depth weights not found in models/.")
+
+    anchor_idx, box, raw_box, keyframe_boxes = _detect_box(
+        frames_dir,
+        frame_files,
+        m,
+        device,
+        keyframe_depths=keyframe_depths if use_depth_prior else None,
+        depth_weight=depth_weight,
+    )
     pad_bottom = float(m.get("base_pad_bottom_frac", 0.0))
     use_point_refinement = bool(m.get("use_point_refinement", False))
     pts_prompt, lbl_prompt = (None, None)
