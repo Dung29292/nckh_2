@@ -262,7 +262,7 @@ mesh_export:         # Buoc 4 (Freeform Differential Pipeline: Eq. 6 MLS -> Eq. 
   symmetry_solid_max_p95_frac: 0.018 # Require tight P95 surface error <= 1.8% diag on solid objects (prevents mouse/box bumps)
   symmetry_cascade_orthogonal: false # Disable second-pass cascade so misaligned C_n never doubles spokes/rims on top of mirror
   symmetry_inlier_spacing_mult: 12.0 # Nguong inlier ICP theo boi so khoang cach diem s_bar (capped by 0.025*diag)
-  symmetry_gap_spacing_mult: 6.0 # Chi bom diem bu vao lo khuyet thuc su (tranh tao lop vo kep)
+  symmetry_gap_spacing_mult: 2.5 # Stitch symmetry void-fill seamlessly into MVS rims without leaving a disconnected moat
   symmetry_max_added_ratio: 0.30 # Cap symmetry fill <= 30% of observed points to avoid clogging open spoke windows
   base_slice_frac: 0.06         # Cat sach 6% ria chan rang cua tiep giap ban xoay truoc khi bit day phang
   floor_snap_frac: 0.02
@@ -284,6 +284,7 @@ mesh_export:         # Buoc 4 (Freeform Differential Pipeline: Eq. 6 MLS -> Eq. 
   align_upright: true           # tu dong can thang truc Z-up, dua ve goc (0,0) va tiep dat sat san Z=0
 
   # --- Bo sung be mat Visual Hull (100% offline tu mask Buoc 2 + camera COLMAP, chi dien vung MVS trong hoan toan) ---
+  prompt_guided_completion: true # Tu dong phan tich --prompt (Anh/Viet) -> chon chien luoc lap day dung cho (100% offline)
   visual_hull_surface_fill: true
   visual_hull_res: 80
   visual_hull_pad_frac: 0.06
@@ -349,6 +350,23 @@ mesh_refine:             # Buoc 5: Pipeline tinh chinh, remesh & kiem dinh 6 mat
     pca_eigen_ratio_min: 1.15
     aspect_ratio_bad_thr: 4.0   # nguong tam giac det/rang cua (AR > 4)
     min_angle_bad_deg: 15.0
+  features:                     # Feature-aware detection (Planes, Sharp Edges, Corners & Intersections)
+    enable: true                # Master toggle for feature-aware detection & protection
+    enable_plane_detection: true
+    enable_sharp_edge_detection: true
+    enable_corner_detection: true
+    plane_normal_angle_deg: 12.0    # Max adjacent face normal angle inside a planar region
+    plane_dist_tol_frac: 0.008      # RMS vertex-to-plane tolerance (fraction of bbox_diag)
+    plane_min_area_ratio: 0.02      # Ignore tiny noise facets < 2% total mesh area
+    plane_min_triangles: 8
+    plane_merge_angle_deg: 10.0     # Merge coplanar regions within 10 deg
+    plane_merge_dist_frac: 0.012    # Merge coplanar regions within 1.2% diag offset
+    max_planes: 32
+    sharp_edge_angle_deg: 30.0      # Dihedral angle threshold classifying sharp feature edges
+    right_angle_tol_deg: 8.0        # Analytical tolerance for reporting near-90-deg intersections (non-forcing)
+    smooth_sharp_edge_weight: 0.12  # Smoothing attenuation on sharp edges & plane intersections
+    smooth_plane_normal_damping: 0.90 # Suppress normal-direction drift on detected large planes
+    preservation_tol_frac: 0.015    # Tolerance (fraction of diag) for feature preservation ratio
   alignment:
     align_mode: "preserve"      # preserve | pca_canonical | reference_icp | manhattan
     normalize_unit_scale: false
@@ -371,6 +389,23 @@ mesh_refine:             # Buoc 5: Pipeline tinh chinh, remesh & kiem dinh 6 mat
     spike_sigma_threshold: 3.5
     spike_edge_mult: 1.5
     spike_pull_strength: 0.85
+    suppress_blisters: true         # phan biet & khu mun loi/lo ro nho cuc bo (bao toan ranh/canh chi tiet dai)
+    blister_sigma_threshold: 2.8
+    blister_min_height_frac: 0.0025
+    blister_max_patch_frac: 0.015
+    blister_elongation_max: 4.5
+    blister_smooth_iters: 6
+    blister_protect_boundary: true   # Protect open rims / spoked wheel boundaries during blister fairing
+    blister_max_disp_frac: 0.015     # Hard displacement clamp (1.5% diag) preventing thin-wall collapse
+  target_isolation:
+    enable: true                     # Isolate component matching --prompt when multiple objects appear
+    min_component_triangles: 30      # Ignore tiny dust fragments when scoring scene components
+    select_largest_if_generic: false # Keep all components when prompt is generic ("object")
+  missing_surface_interpolation:
+    enable: true                     # Controlled offline prior-guided missing-face & underside interpolation
+    min_proportion_match: 0.25       # Scale back interpolation if observed bbox contradicts prompt prior
+    base_z_tol_frac: 0.04            # Bottom-boundary tolerance for flat underside capping (planar_base only)
+    reference_dir: "data/reference_catalog" # Optional local offline template/prior directory (0 network calls)
   remesh:
     enable: true                    # chuan hoa mat do tam giac 6 mat bang PyMeshLab isotropic remeshing
     target_edge_frac: 0.004         # 0.4% bbox_diag preserves crisp ribs, handles & fine contours
@@ -378,6 +413,9 @@ mesh_refine:             # Buoc 5: Pipeline tinh chinh, remesh & kiem dinh 6 mat
     feature_angle_deg: 28.0         # 28 deg: locks crisp mechanical/box creases while smoothing curved faces
     adaptive: true
     preserve_uvs: true              # tu dong bo qua remesh neu mesh co UV can giu
+    snap_corners: true              # snap remeshed vertices within 0.45*target_len back to sharp corners
+    max_drift_frac: 0.03            # auto-rollback remesh if surface P95 drift exceeds 3% diag (0 = off)
+    max_triangles_cap: 350000       # prevent memory/CPU blowup on very large meshes
   smoothing:
     mode: "hybrid"                  # Curvature/crease-preserving hybrid (bilateral normal + gentle volume-preserving Taubin)
     batch_iters: 2                  # micro-batch kiem tra do troi
@@ -391,6 +429,8 @@ mesh_refine:             # Buoc 5: Pipeline tinh chinh, remesh & kiem dinh 6 mat
     bilateral_step_size: 0.85
   audit:
     enable_report: true             # xuat refine_audit/stage_metrics.json & before_after_6side_audit.png
+    compute_geometry_comparison: true # xuat Chamfer, Hausdorff, HD95, plane/edge preservation error ra JSON
+    comparison_samples: 15000       # so diem lay mau be mat de tinh symmetric surface distance
     save_intermediates: false       # bat true neu muon luu them stage3_cleaned.obj, stage4a_remeshed.obj
     render_visuals: true
     render_dpi: 150
@@ -402,33 +442,36 @@ profiles:                # Ho so ghi de theo loai vat the (goi qua --profile <te
     surface_router:
       mode: "freeform_object"
     mesh_export:
-      visual_hull_consistency: 0.95
+      visual_hull_consistency: 0.90
       symmetry_solid_max_p95_frac: 0.025
       solid_base_erode_iters: 2
-      poisson_depth: 7
-      poisson_point_weight: 1.2
+      poisson_depth: 8
+      poisson_point_weight: 3.0
       poisson_density_trim_percentile: 0.0
-      mls_iter: 3
+      mls_iter: 1
       mls_polynomial_order: 2
-      mls_alpha: 0.85
-      normal_smooth_iter: 4
-      smooth_iter: 15
+      mls_alpha: 0.55
+      normal_smooth_iter: 2
+      smooth_iter: 4
       polish_iter: 0
       remove_table_plane: false
     mesh_refine:
       remesh:
         enable: true
-        target_edge_frac: 0.006
+        target_edge_frac: 0.004
         iterations: 3
-        feature_angle_deg: 35.0
+        feature_angle_deg: 28.0
         adaptive: true
       smoothing:
-        mode: "taubin"
+        mode: "hybrid"
         batch_iters: 2
-        max_batches: 14
-        max_drift_frac: 0.015
-        taubin_lambda: 0.42
-        taubin_mu: -0.44
+        max_batches: 4
+        max_drift_frac: 0.004
+        taubin_lambda: 0.35
+        taubin_mu: -0.37
+        bilateral_sigma_s_scale: 1.5
+        bilateral_sigma_r: 0.22
+        bilateral_anchor_weight: 0.14
 
   sharp_cad:             # Vat the canh sac / co khi / hinh hop 90 do (tai tao thuc tu point cloud, khong hardcode box)
     surface_router:

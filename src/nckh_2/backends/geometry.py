@@ -1121,3 +1121,532 @@ def export_obj(
                 path.write_text("\n".join(missing) + "\n" + text, encoding="utf-8")
         except Exception:
             pass
+
+
+# ---------------------------------------------------------------------------
+# TARGET-PROMPT OBJECT ISOLATION & CONTROLLED MISSING-FACE INTERPOLATION
+# ---------------------------------------------------------------------------
+
+def _component_geometry_descriptors(
+    verts: np.ndarray,
+    tris: np.ndarray,
+    tri_normals: np.ndarray,
+    tri_areas: np.ndarray,
+    comp_mask: np.ndarray,
+) -> dict[str, float]:
+    """Compute deterministic geometric & topological descriptors for a single component."""
+    c_tris = tris[comp_mask]
+    c_areas = tri_areas[comp_mask]
+    c_norms = tri_normals[comp_mask]
+    total_area = float(np.sum(c_areas))
+
+    uniq_v, inv = np.unique(c_tris.ravel(), return_inverse=True)
+    local_v = verts[uniq_v]
+    local_f = inv.reshape(-1, 3)
+
+    # PCA extents & axes
+    centered = local_v - local_v.mean(axis=0, keepdims=True)
+    cov = (centered.T @ centered) / max(len(local_v), 1)
+    eigvals, eigvecs = np.linalg.eigh(cov)
+    order = np.argsort(eigvals)[::-1]
+    axes = eigvecs[:, order]  # columns: major, mid, minor
+    proj = centered @ axes
+    ext = np.maximum(proj.max(axis=0) - proj.min(axis=0), 1.0e-9)
+    e1, e2, e3 = float(ext[0]), float(ext[1]), float(ext[2])
+    elongation = e1 / max(e2, 1.0e-9)
+    flatness = e3 / max(e1, 1.0e-9)
+    xy_circularity = e2 / max(e1, 1.0e-9)
+
+    # Welded Euler characteristic / genus for closed manifold components
+    diag = float(np.linalg.norm(local_v.max(axis=0) - local_v.min(axis=0)))
+    quant = max(diag * 1.0e-6, 1.0e-9)
+    q_v = np.round(local_v / quant).astype(np.int64)
+    _, w_inv = np.unique(q_v, axis=0, return_inverse=True)
+    wf = w_inv[local_f]
+    n_wv = int(w_inv.max()) + 1
+    e_all = np.vstack([
+        np.sort(wf[:, [0, 1]], axis=1),
+        np.sort(wf[:, [1, 2]], axis=1),
+        np.sort(wf[:, [2, 0]], axis=1),
+    ])
+    e_keys = e_all[:, 0].astype(np.int64) * max(n_wv, 1) + e_all[:, 1].astype(np.int64)
+    _, e_cnt = np.unique(e_keys, return_counts=True)
+    n_we = len(e_cnt)
+    n_bnd = int(np.sum(e_cnt == 1))
+    genus = 0.0
+    if n_bnd == 0 and len(wf) > 0:
+        chi = n_wv - n_we + len(wf)
+        genus = float(max(0, round((2 - chi) / 2.0)))
+
+    # 2D projection inner-void ratio (detects spoked wheels / rings / through-holes robustly)
+    grid_n = 48
+    u = (proj[:, 0] - proj[:, 0].min()) / max(e1, 1.0e-9)
+    v = (proj[:, 1] - proj[:, 1].min()) / max(e2, 1.0e-9)
+    iu = np.clip((u * (grid_n - 3) + 1).astype(np.int32), 1, grid_n - 2)
+    iv = np.clip((v * (grid_n - 3) + 1).astype(np.int32), 1, grid_n - 2)
+    occ = np.zeros((grid_n, grid_n), dtype=bool)
+    occ[iu, iv] = True
+    # Also rasterize triangle centroids so sparse meshes don't leak flood-fill
+    c_proj = proj[local_f].mean(axis=1)
+    cu = np.clip(((c_proj[:, 0] - proj[:, 0].min()) / max(e1, 1.0e-9) * (grid_n - 3) + 1).astype(np.int32), 1, grid_n - 2)
+    cv_i = np.clip(((c_proj[:, 1] - proj[:, 1].min()) / max(e2, 1.0e-9) * (grid_n - 3) + 1).astype(np.int32), 1, grid_n - 2)
+    occ[cu, cv_i] = True
+    # Dilate by 1 pixel to close 1-px rasterization gaps
+    from scipy.ndimage import binary_dilation, binary_fill_holes
+    occ_closed = binary_dilation(occ, iterations=1)
+    filled = binary_fill_holes(occ_closed)
+    inner_void = filled & (~occ_closed)
+    filled_px = int(np.sum(filled))
+    inner_void_ratio = float(np.sum(inner_void)) / max(filled_px, 1)
+
+    # Planar base ratio (bottom face perpendicular to Z or minor PCA axis)
+    z_vals = local_v[:, 2]
+    z_min, z_max = float(z_vals.min()), float(z_vals.max())
+    z_span = max(z_max - z_min, 1.0e-9)
+    tri_z = local_v[local_f, 2].mean(axis=1)
+    bottom_face_mask = (tri_z <= z_min + 0.06 * z_span) & (c_norms[:, 2] < -0.70)
+    planar_base_ratio = float(np.sum(c_areas[bottom_face_mask])) / max(total_area, 1.0e-12)
+
+    # Orthogonal normal alignment ratio (high for boxes/CAD, low for smooth curves/wheels)
+    cos_thr = float(np.cos(np.deg2rad(18.0)))
+    dots = np.abs(c_norms @ axes)
+    ortho_mask = np.max(dots, axis=1) >= cos_thr
+    ortho_normal_ratio = float(np.sum(c_areas[ortho_mask])) / max(total_area, 1.0e-12)
+
+    return {
+        "num_triangles": float(len(c_tris)),
+        "surface_area": total_area,
+        "elongation": round(elongation, 4),
+        "flatness": round(flatness, 4),
+        "xy_circularity": round(xy_circularity, 4),
+        "genus": genus,
+        "inner_void_ratio": round(inner_void_ratio, 4),
+        "planar_base_ratio": round(planar_base_ratio, 4),
+        "ortho_normal_ratio": round(ortho_normal_ratio, 4),
+        "e1": round(e1, 6),
+        "e2": round(e2, 6),
+        "e3": round(e3, 6),
+    }
+
+
+def _score_component_for_category(desc: dict[str, float], category: str) -> float:
+    """Compute [0, 1] match score between a component's geometry descriptors and target class."""
+    elong = desc["elongation"]
+    flat = desc["flatness"]
+    circ = desc["xy_circularity"]
+    genus = desc["genus"]
+    void_r = desc["inner_void_ratio"]
+    base_r = desc["planar_base_ratio"]
+    ortho_r = desc["ortho_normal_ratio"]
+
+    if category == "wheel_spoked":
+        hole_sig = min(1.0, (0.65 if genus >= 1.0 else 0.0) + min(void_r / 0.12, 1.0) * 0.75)
+        thin_sig = max(0.0, 1.0 - max(0.0, flat - 0.60) / 0.40)
+        no_solid_base = 1.0 - min(base_r / 0.25, 1.0)
+        return round(float(0.45 * hole_sig + 0.30 * circ + 0.15 * thin_sig + 0.10 * no_solid_base), 4)
+
+    if category == "symmetric_object":
+        solid_sig = max(0.0, 1.0 - min(void_r / 0.08, 1.0)) * (0.45 if genus >= 1.0 else 1.0)
+        elong_sig = max(0.0, 1.0 - abs(elong - 1.65) / 1.25)
+        base_sig = min(base_r / 0.15, 1.0)
+        curved_sig = 1.0 - max(0.0, ortho_r - 0.55) / 0.45
+        return round(float(0.35 * solid_sig + 0.25 * elong_sig + 0.25 * base_sig + 0.15 * curved_sig), 4)
+
+    if category == "box_container":
+        solid_sig = max(0.0, 1.0 - min(void_r / 0.08, 1.0)) * (0.5 if genus >= 1.0 else 1.0)
+        base_sig = min(base_r / 0.12, 1.0)
+        return round(float(0.45 * ortho_r + 0.30 * solid_sig + 0.25 * base_sig), 4)
+
+    if category == "cylinder_vessel":
+        solid_sig = max(0.0, 1.0 - min(void_r / 0.08, 1.0)) * (0.5 if genus >= 1.0 else 1.0)
+        pair_circ = max(desc["e2"] / max(desc["e1"], 1.0e-9), desc["e3"] / max(desc["e2"], 1.0e-9))
+        base_sig = min(base_r / 0.12, 1.0)
+        return round(float(0.40 * pair_circ + 0.35 * solid_sig + 0.25 * base_sig), 4)
+
+    return 0.5
+
+
+def isolate_target_component_by_prompt(
+    mesh: o3d.geometry.TriangleMesh,
+    target_prompt: str,
+    sample_name: str = "",
+    min_component_triangles: int = 30,
+    select_largest_if_generic: bool = False,
+) -> tuple[o3d.geometry.TriangleMesh, dict[str, Any]]:
+    """Isolate the disconnected component matching ``target_prompt`` when multiple objects exist.
+
+    Uses 100% offline geometry descriptors (topology/genus, 2D inner-void ratio, PCA aspect
+    ratios, planar base ratio, orthogonal normal alignment) matched against
+    ``OFFLINE_REFERENCE_CATALOG``. Preserves all mesh attributes (vertex colors, UVs, materials).
+    """
+    from nckh_2.pipeline.completion.prior_parser import lookup_offline_reference_prior
+
+    out = o3d.geometry.TriangleMesh(mesh)
+    verts = np.asarray(out.vertices, dtype=np.float64)
+    tris = np.asarray(out.triangles, dtype=np.int32)
+    if len(verts) == 0 or len(tris) == 0:
+        return out, {"applied": False, "reason": "empty_mesh", "components_before": 0, "components_after": 0}
+
+    labels, tri_counts, comp_areas = _spatial_connected_components(verts, tris)
+    n_comp = len(tri_counts)
+    sig_ids = [int(i) for i in range(n_comp) if int(tri_counts[i]) >= int(min_component_triangles)]
+
+    if len(sig_ids) <= 1:
+        return out, {
+            "applied": False,
+            "reason": "single_significant_component",
+            "components_before": n_comp,
+            "components_after": n_comp,
+            "target_prompt": target_prompt,
+        }
+
+    spec = lookup_offline_reference_prior(prompt=target_prompt, sample_name=sample_name)
+    category = spec.category
+
+    if category == "general_object" and not select_largest_if_generic:
+        return out, {
+            "applied": False,
+            "reason": "generic_prompt_preserves_all_components",
+            "target_category": category,
+            "components_before": n_comp,
+            "components_after": n_comp,
+            "target_prompt": target_prompt,
+        }
+
+    out.compute_triangle_normals()
+    tri_norms = np.asarray(out.triangle_normals, dtype=np.float64)
+    e1_v = verts[tris[:, 1]] - verts[tris[:, 0]]
+    e2_v = verts[tris[:, 2]] - verts[tris[:, 0]]
+    tri_areas = 0.5 * np.linalg.norm(np.cross(e1_v, e2_v), axis=1)
+
+    scored: list[dict[str, Any]] = []
+    for cid in sig_ids:
+        cmask = labels == cid
+        desc = _component_geometry_descriptors(verts, tris, tri_norms, tri_areas, cmask)
+        score = (
+            float(comp_areas[cid])
+            if category == "general_object"
+            else _score_component_for_category(desc, category)
+        )
+        scored.append({"component_id": cid, "score": score, **desc})
+
+    scored.sort(key=lambda d: (d["score"], d["surface_area"]), reverse=True)
+    best_cid = int(scored[0]["component_id"])
+
+    remove_mask = labels != best_cid
+    out = remove_triangles_preserving_attributes(out, remove_mask)
+    out.remove_unreferenced_vertices()
+    out.compute_triangle_normals()
+    out.compute_vertex_normals()
+
+    return out, {
+        "applied": True,
+        "reason": f"isolated_{category}",
+        "target_prompt": target_prompt,
+        "target_category": category,
+        "selected_component_id": best_cid,
+        "components_before": n_comp,
+        "significant_components": len(sig_ids),
+        "components_after": 1,
+        "removed_components": n_comp - 1,
+        "component_scores": scored,
+    }
+
+
+def _extract_directed_boundary_loops(tris: np.ndarray) -> list[list[int]]:
+    """Trace closed directed boundary loops from open half-edges of a triangle mesh."""
+    if len(tris) == 0:
+        return []
+
+    # Directed half-edges (u -> v) for every triangle
+    he = np.vstack([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]])
+    undir = np.sort(he, axis=1)
+    n_max = int(tris.max()) + 1
+    keys = undir[:, 0].astype(np.int64) * max(n_max, 1) + undir[:, 1].astype(np.int64)
+    _, first_idx, counts = np.unique(keys, return_index=True, return_counts=True)
+    bnd_he = he[first_idx[counts == 1]]
+    if len(bnd_he) == 0:
+        return []
+
+    next_map: dict[int, list[int]] = {}
+    for u, v in bnd_he:
+        next_map.setdefault(int(u), []).append(int(v))
+
+    visited_edges: set[tuple[int, int]] = set()
+    loops: list[list[int]] = []
+
+    for u0, v0 in bnd_he:
+        e0 = (int(u0), int(v0))
+        if e0 in visited_edges:
+            continue
+        loop = [int(u0)]
+        cur_u, cur_v = int(u0), int(v0)
+        visited_edges.add((cur_u, cur_v))
+        closed = False
+        steps = 0
+        max_steps = len(bnd_he) + 2
+        while steps < max_steps:
+            steps += 1
+            if cur_v == loop[0]:
+                closed = True
+                break
+            loop.append(cur_v)
+            nxt_list = next_map.get(cur_v, [])
+            picked = None
+            for cand in nxt_list:
+                if (cur_v, cand) not in visited_edges:
+                    picked = cand
+                    break
+            if picked is None:
+                break
+            visited_edges.add((cur_v, picked))
+            cur_u, cur_v = cur_v, picked
+
+        if closed and len(loop) >= 3:
+            loops.append(loop)
+
+    return loops
+
+
+def interpolate_missing_surfaces_with_prior(
+    mesh: o3d.geometry.TriangleMesh,
+    prompt: str = "",
+    sample_name: str = "",
+    enable: bool = True,
+    max_hole_edges_override: int | None = None,
+    max_hole_area_frac_override: float | None = None,
+    max_added_area_ratio_override: float | None = None,
+    min_proportion_match: float = 0.25,
+    base_z_tol_frac: float = 0.04,
+    reference_dir: Path | None = None,
+) -> tuple[o3d.geometry.TriangleMesh, dict[str, Any]]:
+    """Interpolate missing faces / occluded underside guided by offline class geometry priors.
+
+    Guardrails:
+      - Observed vertices and faces are never moved or overwritten.
+      - Genuine through-holes are preserved whenever ``spec.allow_through_holes`` is True
+        (e.g., ``wheel_spoked``) or a loop exceeds size/area budgets.
+      - Flat underside capping runs only when ``spec.planar_base`` is True and
+        ``allow_through_holes`` is False.
+      - Curved shells receive gentle normal-guided 2-ring patch interpolation to avoid
+        flat facets while clamping lift to <= 15% of loop radius.
+    """
+    from nckh_2.pipeline.completion.prior_parser import lookup_offline_reference_prior
+
+    out = o3d.geometry.TriangleMesh(mesh)
+    verts = np.asarray(out.vertices, dtype=np.float64)
+    tris = np.asarray(out.triangles, dtype=np.int32)
+    if not enable or len(verts) == 0 or len(tris) == 0:
+        return out, {
+            "applied": False,
+            "reason": "disabled" if not enable else "empty_mesh",
+            "holes_detected": 0,
+            "holes_filled": 0,
+            "holes_preserved_as_through_holes": 0,
+            "underside_capped": False,
+            "triangles_added": 0,
+            "added_area_ratio": 0.0,
+        }
+
+    bmin = verts.min(axis=0)
+    bmax = verts.max(axis=0)
+    extents = bmax - bmin
+    diag = float(np.linalg.norm(extents))
+    if diag <= 1.0e-9:
+        return out, {"applied": False, "reason": "degenerate_bbox", "holes_detected": 0, "holes_filled": 0}
+
+    spec = lookup_offline_reference_prior(
+        prompt=prompt,
+        sample_name=sample_name,
+        observed_extents=extents,
+        reference_dir=reference_dir,
+    )
+
+    loops = _extract_directed_boundary_loops(tris)
+    if not loops:
+        return out, {
+            "applied": False,
+            "reason": "already_closed",
+            "reference_category": spec.category,
+            "proportion_match_score": spec.proportion_match_score,
+            "holes_detected": 0,
+            "holes_filled": 0,
+            "holes_preserved_as_through_holes": 0,
+            "underside_capped": False,
+            "triangles_added": 0,
+            "added_area_ratio": 0.0,
+        }
+
+    e1_v = verts[tris[:, 1]] - verts[tris[:, 0]]
+    e2_v = verts[tris[:, 2]] - verts[tris[:, 0]]
+    total_area = max(float(np.sum(0.5 * np.linalg.norm(np.cross(e1_v, e2_v), axis=1))), 1.0e-12)
+
+    max_edges = int(max_hole_edges_override) if max_hole_edges_override is not None else int(spec.max_hole_edges)
+    max_hole_area = (
+        float(max_hole_area_frac_override) if max_hole_area_frac_override is not None else float(spec.max_hole_area_frac)
+    )
+    max_added_ratio = (
+        float(max_added_area_ratio_override)
+        if max_added_area_ratio_override is not None
+        else float(spec.max_added_area_ratio)
+    )
+
+    # Scale back aggressive interpolation if observed proportions contradict the prompt class
+    if spec.proportion_match_score < float(min_proportion_match):
+        max_edges = min(max_edges, 24)
+        max_hole_area = min(max_hole_area, 0.03)
+        max_added_ratio = min(max_added_ratio, 0.10)
+
+    out.compute_vertex_normals()
+    v_norms = np.asarray(out.vertex_normals, dtype=np.float64)
+    has_colors = bool(out.has_vertex_colors() and len(out.vertex_colors) == len(verts))
+    v_cols = np.asarray(out.vertex_colors, dtype=np.float64) if has_colors else None
+
+    new_verts_list: list[np.ndarray] = [verts]
+    new_cols_list: list[np.ndarray] = [v_cols] if v_cols is not None else []
+    new_tris_list: list[np.ndarray] = [tris]
+    next_vid = len(verts)
+
+    holes_filled = 0
+    holes_preserved = 0
+    underside_capped = False
+    added_area = 0.0
+    triangles_added = 0
+    z_min = float(bmin[2])
+
+    for loop in loops:
+        k = len(loop)
+        pts_l = verts[loop]
+        centroid = pts_l.mean(axis=0)
+        # Estimate loop area via fan from centroid
+        p_next = np.roll(pts_l, -1, axis=0)
+        fan_areas = 0.5 * np.linalg.norm(np.cross(pts_l - centroid, p_next - centroid), axis=1)
+        loop_area = float(np.sum(fan_areas))
+        loop_area_frac = loop_area / total_area
+
+        # Check if loop is an occluded flat underside (planar_base=True, solid object)
+        loop_span_xy = float(max(pts_l[:, 0].max() - pts_l[:, 0].min(), pts_l[:, 1].max() - pts_l[:, 1].min()))
+        is_bottom_loop = (
+            spec.planar_base
+            and (not spec.allow_through_holes)
+            and float(pts_l[:, 2].max()) <= z_min + float(base_z_tol_frac) * diag
+            and loop_span_xy >= 0.18 * max(float(extents[0]), float(extents[1]), 1.0e-9)
+        )
+
+        if is_bottom_loop:
+            if (added_area + loop_area) / total_area <= max(max_added_ratio, 0.45):
+                c_pt = centroid.copy()
+                c_pt[2] = z_min
+                c_id = next_vid
+                next_vid += 1
+                new_verts_list.append(c_pt.reshape(1, 3))
+                if v_cols is not None:
+                    new_cols_list.append(v_cols[loop].mean(axis=0, keepdims=True))
+                # Reverse boundary direction (v_{i+1}, v_i) to maintain consistent outward winding
+                cap_tris = np.array(
+                    [[loop[(i + 1) % k], loop[i], c_id] for i in range(k)],
+                    dtype=np.int32,
+                )
+                # Ensure downward normal (-Z) on bottom cap
+                v_all_tmp = np.vstack(new_verts_list)
+                n_check = np.cross(
+                    v_all_tmp[cap_tris[:, 1]] - v_all_tmp[cap_tris[:, 0]],
+                    v_all_tmp[cap_tris[:, 2]] - v_all_tmp[cap_tris[:, 0]],
+                ).mean(axis=0)
+                if float(n_check[2]) > 0.0:
+                    cap_tris = cap_tris[:, [0, 2, 1]]
+                new_tris_list.append(cap_tris)
+                added_area += loop_area
+                triangles_added += len(cap_tris)
+                holes_filled += 1
+                underside_capped = True
+            else:
+                holes_preserved += 1
+            continue
+
+        # Strictly guard genuine through-holes and oversized openings
+        if k > max_edges or loop_area_frac > max_hole_area or (added_area + loop_area) / total_area > max_added_ratio:
+            holes_preserved += 1
+            continue
+
+        # Smooth 2-ring dome patch for curved shells vs direct fan for small/planar gaps
+        if spec.prefer_smooth_patch and k >= 6:
+            avg_n = v_norms[loop].mean(axis=0)
+            n_len = float(np.linalg.norm(avg_n))
+            avg_n = (avg_n / n_len) if n_len > 1.0e-9 else np.zeros(3, dtype=np.float64)
+            loop_rad = float(np.mean(np.linalg.norm(pts_l - centroid, axis=1)))
+            # Compute gentle dome lift from outward normal tilt, clamped <= 15% of loop radius
+            rad_vecs = pts_l - centroid
+            rad_norm = np.linalg.norm(rad_vecs, axis=1, keepdims=True)
+            rad_unit = rad_vecs / np.maximum(rad_norm, 1.0e-9)
+            outward_tilt = float(np.clip(np.mean(np.einsum("ij,ij->i", v_norms[loop], rad_unit)), -0.35, 0.35))
+            lift = float(np.clip(0.25 * outward_tilt * loop_rad, -0.15 * loop_rad, 0.15 * loop_rad))
+
+            mid_pts = 0.55 * pts_l + 0.45 * centroid + (0.65 * lift) * avg_n
+            c_pt = centroid + lift * avg_n
+            mid_ids = np.arange(next_vid, next_vid + k, dtype=np.int32)
+            c_id = next_vid + k
+            next_vid += k + 1
+            new_verts_list.append(np.vstack([mid_pts, c_pt.reshape(1, 3)]))
+            if v_cols is not None:
+                c_col = v_cols[loop].mean(axis=0, keepdims=True)
+                mid_cols = 0.55 * v_cols[loop] + 0.45 * c_col
+                new_cols_list.append(np.vstack([mid_cols, c_col]))
+
+            patch_tris: list[list[int]] = []
+            for i in range(k):
+                i_n = (i + 1) % k
+                # Outer quad split (boundary reversed: loop[i_n] -> loop[i])
+                patch_tris.append([loop[i_n], loop[i], int(mid_ids[i])])
+                patch_tris.append([loop[i_n], int(mid_ids[i]), int(mid_ids[i_n])])
+                # Inner fan
+                patch_tris.append([int(mid_ids[i_n]), int(mid_ids[i]), c_id])
+            arr_t = np.asarray(patch_tris, dtype=np.int32)
+            new_tris_list.append(arr_t)
+            triangles_added += len(arr_t)
+        else:
+            c_id = next_vid
+            next_vid += 1
+            new_verts_list.append(centroid.reshape(1, 3))
+            if v_cols is not None:
+                new_cols_list.append(v_cols[loop].mean(axis=0, keepdims=True))
+            arr_t = np.array([[loop[(i + 1) % k], loop[i], c_id] for i in range(k)], dtype=np.int32)
+            new_tris_list.append(arr_t)
+            triangles_added += len(arr_t)
+
+        added_area += loop_area
+        holes_filled += 1
+
+    if holes_filled == 0:
+        return out, {
+            "applied": False,
+            "reason": "all_holes_preserved_by_guardrails",
+            "reference_category": spec.category,
+            "proportion_match_score": spec.proportion_match_score,
+            "holes_detected": len(loops),
+            "holes_filled": 0,
+            "holes_preserved_as_through_holes": holes_preserved,
+            "underside_capped": False,
+            "triangles_added": 0,
+            "added_area_ratio": 0.0,
+        }
+
+    out.vertices = o3d.utility.Vector3dVector(np.vstack(new_verts_list))
+    out.triangles = o3d.utility.Vector3iVector(np.vstack(new_tris_list))
+    if v_cols is not None and new_cols_list:
+        out.vertex_colors = o3d.utility.Vector3dVector(np.vstack(new_cols_list))
+    out.compute_triangle_normals()
+    out.compute_vertex_normals()
+
+    return out, {
+        "applied": True,
+        "reason": "prior_guided_interpolation_applied",
+        "reference_category": spec.category,
+        "proportion_match_score": spec.proportion_match_score,
+        "holes_detected": len(loops),
+        "holes_filled": holes_filled,
+        "holes_preserved_as_through_holes": holes_preserved,
+        "underside_capped": underside_capped,
+        "triangles_added": triangles_added,
+        "added_area_ratio": round(added_area / total_area, 4),
+    }

@@ -86,9 +86,231 @@ class MeshAuditReport:
     ref_dev_p95: float | None
     ref_dev_p99: float | None
     sides: dict[str, dict[str, Any]]
+    is_self_intersecting: bool | None = False
+    self_intersecting_triangles: int = 0
+    self_intersection_status: str = "not_evaluated"  # passed | failed | skipped | not_evaluated
+    normal_consistency: float = 1.0
 
     def to_dict(self) -> dict[str, Any]:
         return dataclasses.asdict(self)
+
+
+@dataclasses.dataclass
+class SurfaceDistanceStats:
+    """Symmetric surface-sampled distance metrics (Chamfer, Hausdorff, HD95, mean/P95)."""
+
+    chamfer_l1: float
+    chamfer_l2: float
+    hausdorff: float
+    hd95: float
+    surface_dist_mean: float
+    surface_dist_p95: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+
+@dataclasses.dataclass
+class GeometryComparisonReport:
+    """Quantitative comparison cleanly separating before-vs-after and vs-reference metrics."""
+
+    before_vs_after: dict[str, Any]
+    vs_reference: dict[str, Any] | None
+    dimension_deviation_abs: tuple[float, float, float]
+    dimension_deviation_pct: tuple[float, float, float]
+    plane_preservation_error_mean: float | None
+    plane_preservation_error_p95: float | None
+    sharp_edge_preservation_error_mean: float | None
+    sharp_edge_preservation_error_p95: float | None
+    feature_preservation_ratio: float
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+
+def detect_self_intersections(
+    mesh: o3d.geometry.TriangleMesh,
+    max_triangles_exact: int = 50000,
+) -> tuple[bool | None, int, str]:
+    """Detect self-intersecting triangles with resource cap and explicit 4-state status.
+
+    Returns ``(is_self_intersecting, num_intersecting_pairs, status)`` where ``status`` is
+    strictly one of ``"passed" | "failed" | "skipped" | "not_evaluated"``.
+    Never reports ``"passed"`` when skipped due to resource limits or errors.
+    """
+    n_t = len(mesh.triangles)
+    if n_t < 2:
+        return False, 0, "not_evaluated"
+    if n_t > int(max_triangles_exact):
+        return None, 0, "skipped"
+    try:
+        pairs = np.asarray(mesh.get_self_intersecting_triangles(), dtype=np.int32)
+        n_pairs = int(len(pairs))
+        if n_pairs > 0:
+            return True, n_pairs, "failed"
+        return False, 0, "passed"
+    except Exception:
+        return None, 0, "not_evaluated"
+
+
+def compute_normal_consistency(mesh: o3d.geometry.TriangleMesh) -> float:
+    """Compute fraction of adjacent interior triangle pairs with consistent edge winding.
+
+    A consistently oriented manifold surface has opposite half-edge directions ``(u->v)``
+    and ``(v->u)`` across every shared interior edge. Returns a score in ``[0.0, 1.0]``.
+    """
+    tris = np.asarray(mesh.triangles, dtype=np.int32)
+    n_v = len(mesh.vertices)
+    if len(tris) < 2 or n_v < 3:
+        return 1.0
+
+    # Directed half-edges (u -> v)
+    he = np.vstack([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]]).astype(np.int64)
+    u_min = np.minimum(he[:, 0], he[:, 1])
+    u_max = np.maximum(he[:, 0], he[:, 1])
+    direction = he[:, 0] < he[:, 1]  # True if u -> v is ascending, False if descending
+
+    stride = int(n_v) + 1
+    keys = u_min * stride + u_max
+    order = np.argsort(keys, kind="mergesort")
+    keys_s = keys[order]
+    dir_s = direction[order]
+
+    change = np.empty(len(keys_s) + 1, dtype=bool)
+    change[0] = True
+    change[-1] = True
+    change[1:-1] = keys_s[1:] != keys_s[:-1]
+    starts = np.nonzero(change[:-1])[0]
+    counts = np.diff(np.nonzero(change)[0])
+
+    int_starts = starts[counts == 2]
+    if len(int_starts) == 0:
+        return 1.0
+    # Consistent winding across a shared interior edge means opposite half-edge directions
+    consistent = dir_s[int_starts] != dir_s[int_starts + 1]
+    return round(float(np.mean(consistent)), 4)
+
+
+def _batched_kdtree_distances(
+    tree: cKDTree,
+    query_pts: np.ndarray,
+    batch_size: int = 25000,
+) -> np.ndarray:
+    """Query nearest-neighbor distances in fixed-size batches to bound RAM on large meshes."""
+    n = len(query_pts)
+    if n == 0:
+        return np.empty(0, dtype=np.float64)
+    if n <= batch_size:
+        d, _ = tree.query(query_pts, k=1)
+        return np.asarray(d, dtype=np.float64)
+    out = np.empty(n, dtype=np.float64)
+    for start in range(0, n, int(batch_size)):
+        end = min(start + int(batch_size), n)
+        d_b, _ = tree.query(query_pts[start:end], k=1)
+        out[start:end] = d_b
+    return out
+
+
+def _compute_symmetric_surface_distances(
+    pts_a: np.ndarray,
+    pts_b: np.ndarray,
+    batch_size: int = 25000,
+) -> SurfaceDistanceStats:
+    """Compute true symmetric Chamfer (L1/L2), Hausdorff, HD95, and mean/P95 via batched KDTree."""
+    if len(pts_a) == 0 or len(pts_b) == 0:
+        return SurfaceDistanceStats(0.0, 0.0, 0.0, 0.0, 0.0, 0.0)
+    d_ab = _batched_kdtree_distances(cKDTree(pts_b), pts_a, batch_size=batch_size)
+    d_ba = _batched_kdtree_distances(cKDTree(pts_a), pts_b, batch_size=batch_size)
+
+    chamfer_l1 = 0.5 * (float(np.mean(d_ab)) + float(np.mean(d_ba)))
+    chamfer_l2 = float(np.sqrt(0.5 * (float(np.mean(d_ab ** 2)) + float(np.mean(d_ba ** 2)))))
+    hausdorff = max(float(np.max(d_ab)), float(np.max(d_ba)))
+    hd95 = max(float(np.percentile(d_ab, 95.0)), float(np.percentile(d_ba, 95.0)))
+    surf_mean = float(np.mean(d_ab))
+    surf_p95 = float(np.percentile(d_ab, 95.0))
+    return SurfaceDistanceStats(
+        chamfer_l1=round(chamfer_l1, 6),
+        chamfer_l2=round(chamfer_l2, 6),
+        hausdorff=round(hausdorff, 6),
+        hd95=round(hd95, 6),
+        surface_dist_mean=round(surf_mean, 6),
+        surface_dist_p95=round(surf_p95, 6),
+    )
+
+
+def compute_mesh_comparison_metrics(
+    before_mesh: o3d.geometry.TriangleMesh,
+    after_mesh: o3d.geometry.TriangleMesh,
+    ref_points: np.ndarray | None = None,
+    ref_mesh: o3d.geometry.TriangleMesh | None = None,
+    before_features: Any | None = None,
+    after_features: Any | None = None,
+    n_samples: int = 20000,
+    feature_tol_frac: float = 0.015,
+) -> GeometryComparisonReport:
+    """Compare before-vs-after refinement and optional reference using uniform surface sampling."""
+    from nckh_2.backends.features import detect_mesh_features, evaluate_feature_preservation
+
+    v_bef = np.asarray(before_mesh.vertices, dtype=np.float64)
+    v_aft = np.asarray(after_mesh.vertices, dtype=np.float64)
+    if len(v_bef) > 0 and len(v_aft) > 0:
+        ext_b = v_bef.max(axis=0) - v_bef.min(axis=0)
+        ext_a = v_aft.max(axis=0) - v_aft.min(axis=0)
+        dim_abs = tuple(round(float(abs(a - b)), 6) for a, b in zip(ext_a, ext_b))
+        dim_pct = tuple(
+            round(100.0 * float(abs(a - b)) / max(float(b), 1.0e-9), 4) for a, b in zip(ext_a, ext_b)
+        )
+    else:
+        dim_abs = (0.0, 0.0, 0.0)
+        dim_pct = (0.0, 0.0, 0.0)
+
+    n_s = min(max(1000, int(n_samples)), 50000)
+    pts_bef = (
+        np.asarray(before_mesh.sample_points_uniformly(number_of_points=n_s).points, dtype=np.float64)
+        if len(before_mesh.triangles) > 0
+        else v_bef
+    )
+    pts_aft = (
+        np.asarray(after_mesh.sample_points_uniformly(number_of_points=n_s).points, dtype=np.float64)
+        if len(after_mesh.triangles) > 0
+        else v_aft
+    )
+    ba_stats = _compute_symmetric_surface_distances(pts_aft, pts_bef)
+
+    vs_ref_dict: dict[str, Any] | None = None
+    if ref_mesh is not None and len(ref_mesh.triangles) > 0:
+        pts_ref = np.asarray(ref_mesh.sample_points_uniformly(number_of_points=n_s).points, dtype=np.float64)
+        vs_ref_dict = _compute_symmetric_surface_distances(pts_aft, pts_ref).to_dict()
+        vs_ref_dict["reference_type"] = "mesh_surface"
+    elif ref_points is not None and len(ref_points) > 0:
+        pts_ref = np.asarray(ref_points, dtype=np.float64)
+        if len(pts_ref) > n_s:
+            idx = np.linspace(0, len(pts_ref) - 1, n_s, dtype=int)
+            pts_ref = pts_ref[idx]
+        vs_ref_dict = _compute_symmetric_surface_distances(pts_aft, pts_ref).to_dict()
+        vs_ref_dict["reference_type"] = "point_cloud"
+
+    bf = before_features if before_features is not None else detect_mesh_features(before_mesh)
+    af = after_features if after_features is not None else detect_mesh_features(after_mesh)
+    feat_eval = evaluate_feature_preservation(
+        before_mesh=before_mesh,
+        after_mesh=after_mesh,
+        before_features=bf,
+        after_features=af,
+        feature_tol_frac=feature_tol_frac,
+    )
+
+    return GeometryComparisonReport(
+        before_vs_after=ba_stats.to_dict(),
+        vs_reference=vs_ref_dict,
+        dimension_deviation_abs=dim_abs,
+        dimension_deviation_pct=dim_pct,
+        plane_preservation_error_mean=feat_eval["plane_preservation_error_mean"],
+        plane_preservation_error_p95=feat_eval["plane_preservation_error_p95"],
+        sharp_edge_preservation_error_mean=feat_eval["sharp_edge_preservation_error_mean"],
+        sharp_edge_preservation_error_p95=feat_eval["sharp_edge_preservation_error_p95"],
+        feature_preservation_ratio=feat_eval["feature_preservation_ratio"],
+    )
 
 
 def compute_triangle_quality(
@@ -211,6 +433,8 @@ def audit_mesh(
     nm_edges = len(mesh.get_non_manifold_edges(allow_boundary_edges=True))
     nm_verts = len(mesh.get_non_manifold_vertices())
     watertight = is_mesh_watertight(mesh)
+    is_self_int, n_self_int, si_status = detect_self_intersections(mesh)
+    norm_cons = compute_normal_consistency(mesh)
 
     ar, min_ang, areas = compute_triangle_quality(verts, tris)
     eps_area = max(1e-12, 1e-10 * diag * diag)
@@ -307,6 +531,10 @@ def audit_mesh(
         ref_dev_p95=ref_p95,
         ref_dev_p99=ref_p99,
         sides=sides_dict,
+        is_self_intersecting=is_self_int,
+        self_intersecting_triangles=n_self_int,
+        self_intersection_status=si_status,
+        normal_consistency=norm_cons,
     )
 
 
@@ -316,7 +544,9 @@ def print_audit_summary(report: MeshAuditReport) -> None:
     print(
         f"  Topology : verts={report.num_vertices:,} | tris={report.num_triangles:,} | "
         f"comps={report.num_components} | non_manifold_e={report.non_manifold_edges} | "
-        f"degen={report.degenerate_triangles} | watertight={report.is_watertight}"
+        f"degen={report.degenerate_triangles} | watertight={report.is_watertight} | "
+        f"self_intersect={report.self_intersection_status}({report.self_intersecting_triangles}) | "
+        f"norm_cons={report.normal_consistency:.3f}"
     )
     print(
         f"  Quality  : mean_AR={report.mean_aspect_ratio:.2f} | P95_AR={report.p95_aspect_ratio:.2f} | "

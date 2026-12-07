@@ -1,0 +1,114 @@
+{
+  "generated_at_utc": "2026-12-04T04:55:44.509196+00:00",
+  "inputs": {
+    "mesh": "D:\\nckh_2\\outputs\\mouse_01\\mouse_01_refined.obj",
+    "point_cloud": "D:\\nckh_2\\outputs\\mouse_01\\point_cloud.ply"
+  },
+  "mesh": {
+    "vertex_count": 81815,
+    "triangle_count": 163706,
+    "bounding_box": {
+      "min": [
+        -0.740312,
+        -0.391169,
+        -0.00160968
+      ],
+      "max": [
+        0.727898,
+        0.400253,
+        0.490941
+      ],
+      "dimensions": [
+        1.46821,
+        0.7914220000000001,
+        0.49255068
+      ],
+      "diagonal": 1.7391364404647678
+    },
+    "surface_area": 3.253588944840211,
+    "watertight": true,
+    "winding_consistent": false,
+    "euler_number": -38,
+    "connected_component_count": 1,
+    "degenerate_triangle_count": 0,
+    "degenerate_triangle_ratio": 0.0,
+    "volume": 0.3257899017755456,
+    "volume_note": "Reported only for watertight mesh; still depends on valid orientation and units."
+  },
+  "point_cloud": {
+    "point_count": 155670,
+    "analyzed_point_count": 155670,
+    "bounding_box": {
+      "min": [
+        -1.0862230062484741,
+        1.3730900287628174,
+        1.6573288440704346
+      ],
+      "max": [
+        0.05382237583398819,
+        2.306222438812256,
+        2.8984298706054688
+      ],
+      "dimensions": [
+        1.1400453820824623,
+        0.9331324100494385,
+        1.2411010265350342
+      ],
+      "diagonal": 1.9263362442622878
+    },
+    "nearest_neighbor_distance": {
+      "mean": 0.0031243575708690694,
+      "median": 0.00286982017341186,
+      "p95": 0.005920237887977362,
+      "max": 0.18566658139333722
+    },
+    "statistical_outlier_screen": {
+      "method": "nearest-neighbor distance > mean + 2*std",
+      "threshold": 0.006540263875239707,
+      "outlier_count": 5030,
+      "outlier_ratio": 0.032311941928438365
+    }
+  },
+  "comparison": {
+    "method": "nearest-neighbor distances between source points and uniformly sampled mesh surface",
+    "pointcloud_to_mesh_sampled": {
+      "mean": 2.406598173498805,
+      "median": 2.391554907968865,
+      "p95": 2.704471389421772,
+      "max": 2.8101649622252407
+    },
+    "mesh_to_pointcloud_sampled": {
+      "mean": 2.472074026153703,
+      "median": 2.482142558725864,
+      "p95": 2.7893823343796473,
+      "max": 2.9031983745468577
+    },
+    "symmetric_chamfer_style_mean": 4.878672199652508,
+    "sampled_hausdorff_estimate": 2.9031983745468577,
+    "caveat": "Approximation; sensitive to sampling density, noise, missing data, alignment and coordinate scale."
+  },
+  "checks": [
+    {
+      "name": "mesh_load",
+      "status": "PASS"
+    },
+    {
+      "name": "mesh_topology",
+      "status": "WARNING"
+    },
+    {
+      "name": "degenerate_triangles",
+      "status": "PASS"
+    },
+    {
+      "name": "point_cloud_comparison",
+      "status": "PASS"
+    }
+  ],
+  "summary": {
+    "status": "WARNING",
+    "issues": [
+      "Mesh winding is not consistent."
+    ]
+  }
+}

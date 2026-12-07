@@ -22,6 +22,7 @@ from nckh_2.backends.alignment import (
     align_to_reference_multistart,
     detect_and_prune_ghost_shells,
 )
+from nckh_2.backends.features import MeshFeatureMap, detect_mesh_features
 from nckh_2.backends.geometry import (
     MeshDiagnostics,
     clean_mesh_global,
@@ -29,7 +30,9 @@ from nckh_2.backends.geometry import (
     export_obj,
     extract_obj_mtl_headers,
     ground_mesh_z0,
+    interpolate_missing_surfaces_with_prior,
     is_mesh_watertight,
+    isolate_target_component_by_prompt,
     make_watertight,
     peel_boundary_slivers,
     prune_excess_mesh_extrapolation,
@@ -42,11 +45,13 @@ from nckh_2.backends.smoothing import (
     interpolate_point_confidence_to_mesh,
     pymeshlab_two_step_smooth,
     suppress_mesh_spikes,
+    suppress_surface_blisters,
     transfer_observed_detail_residuals,
 )
 from nckh_2.evaluation.mesh_audit import (
     MeshAuditReport,
     audit_mesh,
+    compute_mesh_comparison_metrics,
     load_reference_points,
     print_audit_summary,
     save_audit_comparison_figure,
@@ -146,6 +151,8 @@ def refine_mesh_with_report(
     audit_only: bool = False,
     audit_dir: Path | None = None,
     mtl_headers: list[str] | None = None,
+    target_prompt: str | None = None,
+    sample_name: str = "",
 ) -> tuple[o3d.geometry.TriangleMesh, RefineReport]:
     """Loi tinh chinh 5 pha dung chung, bao toan he toa do goc & thuoc tinh."""
     t0 = time.perf_counter()
@@ -208,6 +215,42 @@ def refine_mesh_with_report(
             elapsed_sec=time.perf_counter() - t0,
             audit_reports=audit_reports,
             stage_notes={"audit_only": True},
+        )
+
+    # --- PHA 5a-1: Target-Prompt Object Isolation (multi-object scene disambiguation) ---
+    comparison_before_snapshot = orig_snapshot
+    iso_cfg = cfg.get("target_isolation", {}) if isinstance(cfg.get("target_isolation"), dict) else {}
+    eff_prompt = str(target_prompt or iso_cfg.get("prompt", "") or "").strip()
+    if bool(iso_cfg.get("enable", True)) and eff_prompt:
+        out, iso_stats = isolate_target_component_by_prompt(
+            out,
+            target_prompt=eff_prompt,
+            sample_name=sample_name,
+            min_component_triangles=int(iso_cfg.get("min_component_triangles", 30)),
+            select_largest_if_generic=bool(iso_cfg.get("select_largest_if_generic", False)),
+        )
+        stage_notes["target_isolation"] = iso_stats
+        if iso_stats.get("applied", False):
+            comparison_before_snapshot = o3d.geometry.TriangleMesh(out)
+            print(
+                f"  Target isolation: prompt='{eff_prompt}' ({iso_stats.get('target_category')}) -> "
+                f"kept 1/{iso_stats.get('components_before')} components "
+                f"(removed {iso_stats.get('removed_components')})"
+            )
+
+    # --- PHA 5a-2: Feature Detection (Planes, Sharp Edges, Corners & Intersections) ---
+    feat_cfg = cfg.get("features", {}) if isinstance(cfg.get("features"), dict) else {}
+    enable_features = bool(feat_cfg.get("enable", True))
+    features_before: MeshFeatureMap | None = None
+    if enable_features:
+        features_before = detect_mesh_features(out, cfg_features=feat_cfg)
+        stage_notes["features_before"] = features_before.to_summary_dict()
+        print(
+            f"  Feature detection: planes={len(features_before.planes)} "
+            f"(arch={sum(1 for p in features_before.planes if p.is_architectural)}) | "
+            f"sharp_edges={len(features_before.sharp_edges):,} | "
+            f"corners={int(np.sum(features_before.corner_vertex_mask)):,} | "
+            f"intersections={len(features_before.plane_intersections)}"
         )
 
     # --- PHA 5b: Loc vo trung lap (Ghost Shells) & Can truc (tuy chon) ---
@@ -292,10 +335,47 @@ def refine_mesh_with_report(
             print(f"  Spike suppression: xu ly {n_spikes:,} dinh gai nhon")
 
     stage_notes["cleanup"] = {**clean_stats, "boundary_slivers_peeled": peeled, "spikes_suppressed": n_spikes}
+
+    # --- PHA 5c-2: Controlled Prior-Guided Missing-Face & Underside Interpolation ---
+    interp_cfg = (
+        cfg.get("missing_surface_interpolation", {})
+        if isinstance(cfg.get("missing_surface_interpolation"), dict)
+        else {}
+    )
+    if bool(interp_cfg.get("enable", False)):
+        ref_dir_raw = interp_cfg.get("reference_dir")
+        out, interp_stats = interpolate_missing_surfaces_with_prior(
+            out,
+            prompt=eff_prompt,
+            sample_name=sample_name,
+            enable=True,
+            max_hole_edges_override=interp_cfg.get("max_hole_edges"),
+            max_hole_area_frac_override=interp_cfg.get("max_hole_area_frac"),
+            max_added_area_ratio_override=interp_cfg.get("max_added_area_ratio"),
+            min_proportion_match=float(interp_cfg.get("min_proportion_match", 0.25)),
+            base_z_tol_frac=float(interp_cfg.get("base_z_tol_frac", 0.04)),
+            reference_dir=Path(ref_dir_raw) if ref_dir_raw else None,
+        )
+        stage_notes["missing_surface_interpolation"] = interp_stats
+        if interp_stats.get("applied", False):
+            print(
+                f"  Missing-face interpolation [{interp_stats.get('reference_category')}]: "
+                f"filled {interp_stats.get('holes_filled')}/{interp_stats.get('holes_detected')} loops "
+                f"(preserved={interp_stats.get('holes_preserved_as_through_holes')}, "
+                f"+{interp_stats.get('triangles_added'):,} tris, "
+                f"area+{interp_stats.get('added_area_ratio', 0.0)*100:.1f}%)"
+            )
+            v_colors, tri_uvs, mat_ids = _snapshot_attributes(out)
+
     if save_inter and audit_dir is not None:
         export_obj(out, audit_dir / "stage3_cleaned.obj", mtl_headers=mtl_headers)
 
-    # --- PHA 5d: Isotropic Remeshing & Lam min kiem soat do troi ---
+    # --- PHA 5d: Feature-Aware Isotropic Remeshing & Feature-Preserving Smoothing ---
+    # Re-extract features on cleaned mesh so vertex indices align with cleanup topology
+    features_pre_remesh: MeshFeatureMap | None = None
+    if enable_features:
+        features_pre_remesh = detect_mesh_features(out, cfg_features=feat_cfg)
+
     remesh_applied = False
     if bool(_opt(cfg, "remesh", "enable", False)):
         out, r_stats = isotropic_remesh(
@@ -305,19 +385,45 @@ def refine_mesh_with_report(
             feature_angle_deg=float(_opt(cfg, "remesh", "feature_angle_deg", 35.0)),
             adaptive=bool(_opt(cfg, "remesh", "adaptive", True)),
             preserve_uvs=bool(_opt(cfg, "remesh", "preserve_uvs", True)),
+            feature_map=features_pre_remesh,
+            max_drift_frac=float(_opt(cfg, "remesh", "max_drift_frac", 0.0)),
+            max_triangles_cap=int(_opt(cfg, "remesh", "max_triangles_cap", 350000)),
+            snap_corners=bool(_opt(cfg, "remesh", "snap_corners", True)),
         )
         remesh_applied = r_stats.applied
         stage_notes["remesh"] = dataclasses.asdict(r_stats)
         if r_stats.applied:
             print(
                 f"  Isotropic remesh: {r_stats.tris_before:,} -> {r_stats.tris_after:,} tris "
-                f"(target_edge={r_stats.target_edge_len:.5f}, P95_drift={r_stats.p95_drift:.5f})"
+                f"(target_edge={r_stats.target_edge_len:.5f}, P95_drift={r_stats.p95_drift:.5f}, "
+                f"corners_snapped={r_stats.corners_snapped})"
             )
             v_colors, tri_uvs, mat_ids = _snapshot_attributes(out)
             if save_inter and audit_dir is not None:
                 export_obj(out, audit_dir / "stage4a_remeshed.obj", mtl_headers=mtl_headers)
         else:
             print(f"  Isotropic remesh: bo qua ({r_stats.reason})")
+
+    if bool(_opt(cfg, "cleanup", "suppress_blisters", True)):
+        out, n_blister_patches, n_blister_verts = suppress_surface_blisters(
+            out,
+            sigma_threshold=float(_opt(cfg, "cleanup", "blister_sigma_threshold", 2.8)),
+            min_height_frac=float(_opt(cfg, "cleanup", "blister_min_height_frac", 0.0025)),
+            max_patch_frac=float(_opt(cfg, "cleanup", "blister_max_patch_frac", 0.015)),
+            elongation_max=float(_opt(cfg, "cleanup", "blister_elongation_max", 4.5)),
+            smooth_iters=int(_opt(cfg, "cleanup", "blister_smooth_iters", 6)),
+            protect_boundary=bool(_opt(cfg, "cleanup", "blister_protect_boundary", True)),
+            max_disp_frac=float(_opt(cfg, "cleanup", "blister_max_disp_frac", 0.015)),
+        )
+        stage_notes["blister_suppression"] = {
+            "patches_suppressed": n_blister_patches,
+            "vertices_adjusted": n_blister_verts,
+        }
+        if n_blister_patches > 0:
+            print(
+                f"  Blister/pit suppression: lam phang {n_blister_patches:,} cum loi nho "
+                f"({n_blister_verts:,} dinh, bao toan canh/ranh chi tiet)"
+            )
 
     smooth_mode = str(_opt(cfg, "smoothing", "mode", "bilateral_normal", ("smooth_mode",))).strip().lower()
     use_drift_guard = isinstance(cfg.get("smoothing"), dict) or ("max_drift_frac" in cfg)
@@ -327,6 +433,15 @@ def refine_mesh_with_report(
         v_conf = interpolate_point_confidence_to_mesh(out, ref_points, ref_confidence)
 
     pre_smooth_mesh = o3d.geometry.TriangleMesh(out) if enable_audit else None
+
+    # Refresh feature map on post-remesh topology for feature-preserving smoothing
+    features_pre_smooth: MeshFeatureMap | None = None
+    if enable_features and smooth_mode != "none":
+        features_pre_smooth = (
+            detect_mesh_features(out, cfg_features=feat_cfg)
+            if remesh_applied or features_pre_remesh is None
+            else features_pre_remesh
+        )
 
     if smooth_mode == "none":
         print("  Smoothing: bo qua (mode='none')")
@@ -343,6 +458,9 @@ def refine_mesh_with_report(
             bilateral_sigma_r=float(_opt(cfg, "smoothing", "bilateral_sigma_r", 0.25)),
             bilateral_anchor_weight=float(_opt(cfg, "smoothing", "bilateral_anchor_weight", 0.08)),
             vertex_confidence=v_conf,
+            feature_map=features_pre_smooth,
+            sharp_edge_weight=float(feat_cfg.get("smooth_sharp_edge_weight", 0.12)),
+            plane_normal_damping=float(feat_cfg.get("smooth_plane_normal_damping", 0.90)),
         )
         stage_notes["smoothing"] = s_stats
         print(
@@ -406,7 +524,7 @@ def refine_mesh_with_report(
     out.compute_triangle_normals()
     out.compute_vertex_normals()
 
-    # --- PHA 5e: Kiem dinh sau xu ly, luu JSON & bieu do 6 mat ---
+    # --- PHA 5e: Integrity, Feature & Geometry Metrics Comparison, JSON & 6-Side Audit ---
     if enable_audit:
         rep_out = audit_mesh(
             out,
@@ -417,6 +535,30 @@ def refine_mesh_with_report(
         )
         audit_reports.append(rep_out)
         print_audit_summary(rep_out)
+
+        features_after: MeshFeatureMap | None = None
+        if enable_features:
+            features_after = detect_mesh_features(out, cfg_features=feat_cfg)
+            stage_notes["features_after"] = features_after.to_summary_dict()
+
+        if bool(_opt(cfg, "audit", "compute_geometry_comparison", True)):
+            comp = compute_mesh_comparison_metrics(
+                before_mesh=comparison_before_snapshot,
+                after_mesh=out,
+                ref_points=ref_points,
+                before_features=features_before,
+                after_features=features_after,
+                n_samples=int(_opt(cfg, "audit", "comparison_samples", 15000)),
+                feature_tol_frac=float(feat_cfg.get("preservation_tol_frac", 0.015)),
+            )
+            stage_notes["geometry_comparison"] = comp.to_dict()
+            ba = comp.before_vs_after
+            print(
+                f"  Geometry Comparison (before vs after): Chamfer={ba['chamfer_l1']:.5f} | "
+                f"Hausdorff={ba['hausdorff']:.5f} | HD95={ba['hd95']:.5f} | "
+                f"dim_dev_pct={comp.dimension_deviation_pct} | "
+                f"feat_ratio={comp.feature_preservation_ratio:.3f}"
+            )
 
         if pre_smooth_mesh is not None and len(pre_smooth_mesh.triangles) == len(out.triangles):
             det = evaluate_detail_preservation(pre_smooth_mesh, out)
@@ -456,9 +598,18 @@ def refine_mesh(
     r_cfg: dict[str, Any] | None = None,
     ref_points: np.ndarray | None = None,
     ref_confidence: np.ndarray | None = None,
+    target_prompt: str | None = None,
+    sample_name: str = "",
 ) -> o3d.geometry.TriangleMesh:
     """Wrapper gon tra ve truc tiep TriangleMesh da tinh chinh."""
-    refined, _ = refine_mesh_with_report(mesh, r_cfg=r_cfg, ref_points=ref_points, ref_confidence=ref_confidence)
+    refined, _ = refine_mesh_with_report(
+        mesh,
+        r_cfg=r_cfg,
+        ref_points=ref_points,
+        ref_confidence=ref_confidence,
+        target_prompt=target_prompt,
+        sample_name=sample_name,
+    )
     return refined
 
 
@@ -471,6 +622,8 @@ def refine_obj_file(
     ref_confidence: np.ndarray | None = None,
     audit_only: bool = False,
     audit_dir: Path | str | None = None,
+    target_prompt: str | None = None,
+    sample_name: str = "",
 ) -> RefineReport:
     """Doc, tinh chinh va xuat 1 file .obj / .ply bat ky kem bao cao kiem dinh 6 mat."""
     in_p = Path(input_path)
@@ -502,6 +655,8 @@ def refine_obj_file(
         audit_only=audit_only,
         audit_dir=resolved_audit_dir,
         mtl_headers=mtl_headers,
+        target_prompt=target_prompt,
+        sample_name=sample_name,
     )
     if not audit_only:
         export_obj(mesh_refined, out_p, mtl_headers=mtl_headers)

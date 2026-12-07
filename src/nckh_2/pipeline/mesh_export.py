@@ -1806,7 +1806,9 @@ def _filter_pre_poisson_stray_outliers(
             keep_idx = keep_idx[np.asarray(ind_ror, dtype=np.int64)]
             cur = cur_ror
 
-    # 3. Connected-component guard (drops ONLY tiny disconnected floating nubs < min_cluster_frac)
+    # 3. Connected-component guard (drops ONLY tiny disconnected floating nubs < min_cluster_frac
+    #    that are genuinely detached in 3D space > 0.035*diag from the main surface, preserving
+    #    valid Symmetry / Visual Hull void-fill patches sitting directly inside MVS surface gaps)
     min_c_frac = float(e.get("pre_poisson_min_cluster_frac", 0.005))
     eps_db = min(max(6.0 * s_1nn, 0.025 * diag), 0.055 * diag)
     if len(cur.points) >= 200 and min_c_frac > 0.0:
@@ -1818,14 +1820,44 @@ def _filter_pre_poisson_stray_outliers(
             kept_lbls = set(int(u) for u, c in zip(uniq, counts) if int(c) >= min_cnt)
             if not kept_lbls:
                 kept_lbls = {int(uniq[int(np.argmax(counts))])}
+            c_pts_db = np.asarray(cur.points, dtype=np.float64)
+            main_mask = np.isin(labels, list(kept_lbls))
+            if np.any(main_mask) and np.any(~main_mask):
+                main_pts = c_pts_db[main_mask]
+                main_lo = main_pts.min(axis=0)
+                main_hi = main_pts.max(axis=0)
+                main_tree = _cKDTree(main_pts)
+                for u, c in zip(uniq, counts):
+                    ui = int(u)
+                    if ui in kept_lbls:
+                        continue
+                    sub_pts = c_pts_db[labels == ui]
+                    d_to_main, _ = main_tree.query(sub_pts, k=1, workers=-1)
+                    in_bbox_frac = float(
+                        np.mean(np.all((sub_pts >= main_lo[None, :]) & (sub_pts <= main_hi[None, :]), axis=1))
+                    )
+                    # Keep surface-adjacent fill patches OR substantial interior void-fill patches
+                    # (e.g. Symmetry/Visual Hull patches bridging a wide MVS gap inside the object AABB).
+                    # Drop genuinely detached floating nubs outside the main surface.
+                    if float(np.percentile(d_to_main, 25.0)) <= 0.035 * diag or (
+                        int(c) >= 100 and in_bbox_frac >= 0.85
+                    ):
+                        kept_lbls.add(ui)
             c_mask = np.isin(labels, list(kept_lbls))
+            # Also retain sparse surface-adjacent fill points labeled -1 by DBSCAN (within 0.035*diag
+            # of main surface), while still dropping genuinely detached floating specks (> 0.035*diag).
+            noise_idx = np.nonzero(labels < 0)[0]
+            if len(noise_idx) > 0 and np.any(main_mask):
+                d_noise, _ = main_tree.query(c_pts_db[noise_idx], k=1, workers=-1)
+                c_mask[noise_idx[d_noise <= 0.035 * diag]] = True
             if int(np.sum(c_mask)) >= int(0.95 * len(cur.points)) and int(np.sum(c_mask)) < len(cur.points):
                 n_db = len(cur.points) - int(np.sum(c_mask))
                 sel = np.nonzero(c_mask)[0]
                 keep_idx = keep_idx[sel]
                 cur = cur.select_by_index(sel)
 
-    # 4. Local surface-plane & normal-deviation guard (strips sharp protruding stalks/pimples)
+    # 4. Local surface-plane, normal-deviation & isotropic error-blob guard
+    #    Distinguishes real sharp creases (anisotropic planar ridges) from protruding MVS pimples/blobs.
     if cur.has_normals() and len(cur.normals) == len(cur.points) and len(cur.points) >= 100:
         c_pts = np.asarray(cur.points, dtype=np.float64)
         c_nrm = np.asarray(cur.normals, dtype=np.float64)
@@ -1838,7 +1870,20 @@ def _filter_pre_poisson_stray_outliers(
         plane_dev = np.abs(np.einsum("ij,ij->i", c_pts - nbr_cent, nbr_nrm_u))
         n_agree = np.einsum("ij,ij->i", c_nrm, nbr_nrm_u)
         bad_spike = (plane_dev > 0.025 * diag) & (n_agree < 0.25)
-        if np.any(bad_spike) and int(np.sum(~bad_spike)) >= int(0.97 * len(c_pts)):
+
+        # Secondary check for compact isotropic MVS error blobs (high plane deviation + 3D ball scatter)
+        cand_blob = np.nonzero((~bad_spike) & (plane_dev > 0.015 * diag))[0]
+        if len(cand_blob) > 0 and len(cand_blob) <= int(0.10 * len(c_pts)):
+            for bi in cand_blob:
+                loc_p = c_pts[nbr_i[bi]]
+                loc_c = loc_p - loc_p.mean(axis=0, keepdims=True)
+                ev = np.linalg.eigvalsh((loc_c.T @ loc_c) / float(len(loc_p)))
+                ev = np.maximum(ev, 1.0e-12)
+                # Real crease/edge has small ev[0]/ev[1]; isotropic noise pimple has ev[0]/ev[1] > 0.35
+                if (ev[0] / ev[1]) > 0.35 and n_agree[bi] < 0.65:
+                    bad_spike[bi] = True
+
+        if np.any(bad_spike) and int(np.sum(~bad_spike)) >= int(0.95 * len(c_pts)):
             n_spk = int(np.sum(bad_spike))
             sel = np.nonzero(~bad_spike)[0]
             keep_idx = keep_idx[sel]
@@ -1852,6 +1897,85 @@ def _filter_pre_poisson_stray_outliers(
         )
     out_conf = point_conf[keep_idx] if (point_conf is not None and len(point_conf) == n_start) else point_conf
     return cur, out_conf
+
+
+def _rectify_pre_poisson_normals(
+    pc: o3d.geometry.PointCloud,
+    diag: float,
+    has_through_holes: bool = False,
+) -> o3d.geometry.PointCloud:
+    """Rectify inverted normal pockets right before Poisson to prevent flank craters and blister bumps.
+
+    Two object-agnostic passes:
+      1. k-NN neighborhood sign consensus (all objects): flips isolated/pocket normals contradicting
+         their local 25-NN tangent neighborhood.
+      2. Solid-shell outward consistency (solid objects only, ``has_through_holes=False``): flips
+         strongly inward-pointing outer-shell pockets relative to the object's interior medial axis
+         while preserving genuine concave recesses whose neighborhood normals are coherent.
+    """
+    if not pc.has_normals() or len(pc.points) < 200 or diag <= 1.0e-6:
+        return pc
+
+    from scipy.spatial import cKDTree as _cKDTree
+
+    pts = np.asarray(pc.points, dtype=np.float64)
+    nrms = np.asarray(pc.normals, dtype=np.float64).copy()
+    n_len = np.linalg.norm(nrms, axis=1, keepdims=True)
+    nrms /= np.maximum(n_len, 1.0e-12)
+
+    k_nn = min(25, len(pts))
+    tree = _cKDTree(pts)
+    _, nbr_i = tree.query(pts, k=k_nn, workers=-1)
+
+    total_flipped = 0
+
+    # Pass 1: Local k-NN sign consensus (2 passes)
+    for _ in range(2):
+        nbr_mean = nrms[nbr_i].mean(axis=1)
+        nbr_coherence = np.linalg.norm(nbr_mean, axis=1)
+        nbr_u = nbr_mean / np.maximum(nbr_coherence[:, None], 1.0e-12)
+        contradict = (np.einsum("ij,ij->i", nrms, nbr_u) < 0.0) & (nbr_coherence > 0.20)
+        n_flip = int(np.sum(contradict))
+        if n_flip == 0:
+            break
+        nrms[contradict] = -nrms[contradict]
+        total_flipped += n_flip
+
+    # Pass 2: Solid-shell medial-axis outward consistency (NEVER applied to through-hole objects)
+    if not has_through_holes:
+        x_lo, x_hi = float(pts[:, 0].min()), float(pts[:, 0].max())
+        x_span = max(x_hi - x_lo, 1.0e-6)
+        y_med = float(np.median(pts[:, 1]))
+        z_ref = float(np.percentile(pts[:, 2], 25.0))
+        ref_x = np.clip(pts[:, 0], x_lo + 0.15 * x_span, x_hi - 0.15 * x_span)
+        medial_pt = np.column_stack([ref_x, np.full(len(pts), y_med), np.full(len(pts), z_ref)])
+        v_out = pts - medial_pt
+        v_out_len = np.linalg.norm(v_out, axis=1, keepdims=True)
+        v_out_u = v_out / np.maximum(v_out_len, 1.0e-12)
+
+        r_dot = np.einsum("ij,ij->i", nrms, v_out_u)
+        nbr_mean = nrms[nbr_i].mean(axis=1)
+        nbr_coherence = np.linalg.norm(nbr_mean, axis=1)
+        # Flip strongly inward flank pockets where local normals are inconsistent or on outer flank
+        r_p80 = float(np.percentile(v_out_len[:, 0], 80.0))
+        inward_bad = (r_dot < -0.25) & ((nbr_coherence < 0.85) | (v_out_len[:, 0] >= r_p80))
+        n_inward = int(np.sum(inward_bad))
+        if n_inward > 0:
+            nrms[inward_bad] = -nrms[inward_bad]
+            total_flipped += n_inward
+            # One final local consensus cleanup after medial flip
+            nbr_mean2 = nrms[nbr_i].mean(axis=1)
+            nbr_coh2 = np.linalg.norm(nbr_mean2, axis=1)
+            nbr_u2 = nbr_mean2 / np.maximum(nbr_coh2[:, None], 1.0e-12)
+            fix2 = (np.einsum("ij,ij->i", nrms, nbr_u2) < 0.0) & (nbr_coh2 > 0.25)
+            if np.any(fix2):
+                nrms[fix2] = -nrms[fix2]
+                total_flipped += int(np.sum(fix2))
+
+    if total_flipped > 0:
+        pc.normals = o3d.utility.Vector3dVector(nrms)
+        print(f"  Pre-Poisson normal rectification: rectified {total_flipped:,} inverted normal(s)")
+    return pc
 
 
 def _inject_solid_base_boundary_condition(
@@ -1900,7 +2024,7 @@ def _inject_solid_base_boundary_condition(
 
     occ_full = np.zeros((nx, ny), dtype=bool)
     occ_full[ix, iy] = True
-    occ_full = binary_fill_holes(binary_closing(occ_full, iterations=3))
+    occ_full = binary_fill_holes(binary_closing(occ_full, iterations=6))
 
     # Optional gentle perimeter inset (for tapered curved objects whose belly is wider than
     # the base contact pad) avoids a protruding pedestal lip without chopping curved overhanging tails.
@@ -2628,6 +2752,8 @@ def _fill_textureless_voids_with_visual_hull(
         pad = 0.01  # Stay strictly within the observed MVS bounding volume (prevents bottom wedge protrusion)
         cons = float(e.get("visual_hull_consistency", 0.90))
         vh = build_visual_hull(pts, views, grid_res=res, pad_frac=pad, min_mask_consistency=cons)
+        if vh is None:
+            return pc
         occ = vh.occupied
         if int(occ.sum()) < 50:
             return pc
@@ -2702,15 +2828,57 @@ def _fill_textureless_voids_with_visual_hull(
         return pc
 
 
-def run(sample_name: str, cfg: dict[str, Any]) -> None:
-    e = cfg["mesh_export"]
+def run(
+    sample_name: str,
+    cfg: dict[str, Any],
+    out_dir_override: Path | None = None,
+    ply_path_override: Path | None = None,
+    export_figures: bool = True,
+) -> None:
+    e = dict(cfg["mesh_export"])
+    # Optional offline prompt-guided completion prior: reads --prompt or sample meta.json
+    # and routes verified void-fill / symmetry / hole-preservation strategies automatically.
+    if bool(e.get("prompt_guided_completion", True)):
+        try:
+            from nckh_2.core.types import SampleMetadata
+            from nckh_2.pipeline.completion.prior_parser import (
+                derive_prompt_completion_overrides,
+                parse_structural_prior,
+            )
+
+            sdir_p = paths.sample_dir(sample_name)
+            meta_prompt = ""
+            if sdir_p.exists():
+                meta_prompt = str(SampleMetadata.load(sdir_p).prompt or "").strip()
+            cfg_prompt = str(cfg.get("masking", {}).get("prompt", "") or "").strip()
+            eff_prompt = (
+                cfg_prompt
+                if cfg_prompt and cfg_prompt.lower() not in ("object", "box")
+                else (meta_prompt or cfg_prompt)
+            )
+            if eff_prompt:
+                prior = parse_structural_prior(
+                    prompt=eff_prompt,
+                    sample_name=sample_name,
+                    sample_dir=None,
+                    backend="heuristic",
+                )
+                p_over = derive_prompt_completion_overrides(prior)
+                e.update(p_over)
+                print(
+                    f"  [Prompt Prior] prompt='{eff_prompt}' -> category='{prior.object_category}' "
+                    f"(bilateral={prior.bilateral_axes}, rot={prior.rotational_order}, planar_base={prior.planar_base})"
+                )
+        except Exception as err:
+            print(f"  [Prompt Prior] skipped ({err})")
     mode = str(e.get("mesh_mode", "poisson")).strip().lower()
     if mode not in ("bpa", "poisson", "both"):
         print(f"  mesh_mode '{mode}' khong hop le -> dung 'poisson'")
         mode = "poisson"
 
-    out_dir = paths.output_dir(sample_name)
-    ply_path = out_dir / "point_cloud.ply"
+    out_dir = Path(out_dir_override) if out_dir_override is not None else paths.output_dir(sample_name)
+    out_dir.mkdir(parents=True, exist_ok=True)
+    ply_path = Path(ply_path_override) if ply_path_override is not None else (out_dir / "point_cloud.ply")
     if not ply_path.exists():
         raise FileNotFoundError(f"Khong thay {ply_path}, chay Buoc 3 truoc.")
 
@@ -2916,6 +3084,10 @@ def run(sample_name: str, cfg: dict[str, Any]) -> None:
         e_mesh["poisson_density_quantile"] = min(float(e.get("poisson_density_quantile", 0.05)), 0.03)
     print(f"  Hole topology gate: through_holes={has_through_holes} ({hole_reason})")
 
+    # Rectify residual inverted normal pockets right before Poisson so flanks stay smooth without craters/blisters
+    pc = _rectify_pre_poisson_normals(pc, diag, has_through_holes=has_through_holes)
+    obs_pts_can = np.asarray(pc.points, dtype=np.float64)
+
     obs_nrms_can = (
         np.asarray(pc.normals, dtype=np.float64)
         if pc.has_normals() and len(pc.normals) == len(obs_pts_can)
@@ -3081,13 +3253,14 @@ def run(sample_name: str, cfg: dict[str, Any]) -> None:
     shutil.copyfile(str(obj_path), str(out_dir / f"{sample_name}_raw.obj"))
     shutil.copyfile(str(obj_path), str(out_dir / "mesh_raw.obj"))
 
-    try:
-        from nckh_2.evaluation import spec_figures
-        spec_figures.export_all_specification_figures(sample_name, out_dir, mesh, pc, cfg=cfg)
-    except Exception as err:
-        print(f"  [Canh bao] Xuat hinh thong so: {err}")
+    if export_figures:
+        try:
+            from nckh_2.evaluation import spec_figures
+            spec_figures.export_all_specification_figures(sample_name, out_dir, mesh, pc, cfg=cfg)
+        except Exception as err:
+            print(f"  [Canh bao] Xuat hinh thong so: {err}")
 
-    if cfg.get("mesh_refine", {}).get("auto_run", True):
+    if out_dir_override is None and cfg.get("mesh_refine", {}).get("auto_run", True):
         from nckh_2.pipeline import mesh_refine
         mesh_refine.run(sample_name, cfg)
     else:

@@ -136,9 +136,22 @@ def extract_observed_palette(cutout_paths: list[Path], max_images: int = 4) -> t
 # DETERMINISTIC HEURISTIC PARSER + OPTIONAL VLM API ENRICHMENT
 # ---------------------------------------------------------------------------
 
-_CYLINDER_KW = ("bottle", "jar", "cup", "mug", "can", "vase", "tumbler", "cylinder", "thermos")
-_BOX_KW = ("box", "toolbox", "carton", "crate", "case", "package", "cube", "container", "chest")
-_SYMMETRIC_KW = ("mouse", "chair", "shoe", "car", "keyboard", "monitor", "laptop", "helmet", "controller", "headphone")
+_CYLINDER_KW = (
+    "bottle", "jar", "cup", "mug", "can", "vase", "tumbler", "cylinder", "thermos",
+    "chai", "lo", "lọ", "coc", "cốc", "ly", "binh", "bình",
+)
+_BOX_KW = (
+    "box", "toolbox", "carton", "crate", "case", "package", "cube", "container", "chest", "book",
+    "hop", "hộp", "thung", "thùng", "sach", "sách", "tu", "tủ",
+)
+_SYMMETRIC_KW = (
+    "mouse", "chair", "shoe", "car", "keyboard", "monitor", "laptop", "helmet", "controller", "headphone",
+    "chuot", "chuột", "giay", "giày", "xe", "tai nghe", "tay cam", "tay cầm",
+)
+_WHEEL_HOLE_KW = (
+    "wheel", "rim", "gear", "ring", "donut", "torus", "spoked", "hollow", "through-hole",
+    "banh xe", "bánh xe", "vanh", "vành", "banh rang", "bánh răng", "co lo", "có lỗ", "rong", "rỗng",
+)
 
 
 def _heuristic_prior(
@@ -150,11 +163,18 @@ def _heuristic_prior(
     clean_prompt = prompt.strip() or sample_name.replace("_", " ")
     low = f"{clean_prompt} {sample_name}".lower()
 
-    is_cyl = any(k in low for k in _CYLINDER_KW)
-    is_box = (not is_cyl) and any(k in low for k in _BOX_KW)
-    is_sym = any(k in low for k in _SYMMETRIC_KW)
+    is_wheel = any(k in low for k in _WHEEL_HOLE_KW)
+    is_cyl = (not is_wheel) and any(k in low for k in _CYLINDER_KW)
+    is_box = (not is_wheel) and (not is_cyl) and any(k in low for k in _BOX_KW)
+    is_sym = (not is_wheel) and any(k in low for k in _SYMMETRIC_KW)
 
-    if is_cyl:
+    if is_wheel:
+        category = "wheel_spoked"
+        bilateral_axes = [0, 1]
+        rotational_order = 3
+        sharp_parts = ["spokes", "rim_edges", "hub_collar"]
+        smooth_parts = ["tire_tread", "outer_rim"]
+    elif is_cyl:
         category = "cylinder_vessel"
         bilateral_axes = [0, 1]
         rotational_order = 8
@@ -168,13 +188,13 @@ def _heuristic_prior(
         smooth_parts = ["lid_bevel", "flat_panels"]
     elif is_sym:
         category = "symmetric_object"
-        bilateral_axes = [0]
+        bilateral_axes = [1]   # mirror across longitudinal XZ plane (Y -> -Y) in canonical frame
         rotational_order = 0
         sharp_parts = ["seam_lines", "buttons", "wheel_edges"]
         smooth_parts = ["ergonomic_shell"]
     else:
         category = "general_object"
-        bilateral_axes = [0] if ("symmetric" in low or "symmetrical" in low) else []
+        bilateral_axes = [0] if ("symmetric" in low or "symmetrical" in low or "doi xung" in low or "đối xứng" in low) else []
         rotational_order = 0
         sharp_parts = ["edges", "corners", "panel_seams"]
         smooth_parts = ["curved_surfaces"]
@@ -210,7 +230,7 @@ def _heuristic_prior(
         detected_product_keywords=[kw_main],
         bilateral_axes=bilateral_axes,
         rotational_order=rotational_order,
-        planar_base=True,
+        planar_base=(not is_wheel),
         web_search_queries=web_queries,
         view_prompts=view_prompts,
         sharp_crease_parts=sharp_parts,
@@ -325,3 +345,259 @@ def parse_structural_prior(
     if cache_path is not None:
         prior.save(cache_path)
     return prior
+
+
+def derive_prompt_completion_overrides(prior: StructuralPrior) -> dict[str, Any]:
+    """Translate a parsed ``StructuralPrior`` into targeted, safe ``mesh_export`` overrides.
+
+    100% offline and geometry-grounded: never fabricates fake primitives; strictly selects
+    which verified real-data completion strategies (bilateral mirror, rotational C_n,
+    BIC planar/cylindrical fill, Visual Hull envelope, or through-hole protection) fit the
+    described object category.
+    """
+    cat = str(prior.object_category).strip().lower()
+
+    if cat == "wheel_spoked":
+        return {
+            "preserve_holes": True,
+            "visual_hull_surface_fill": False,
+            "solid_poisson_base_bc": False,
+            "planar_base_cap": False,
+            "bic_region_void_fill": False,
+            "symmetry_completion_enable": True,
+            "symmetry_rotational_orders": [2, 3, 4, 6],
+            "symmetry_gap_spacing_mult": 4.0,
+            "symmetry_max_added_ratio": 0.30,
+        }
+
+    if cat == "symmetric_object":
+        return {
+            "preserve_holes": True,
+            "visual_hull_surface_fill": True,
+            "visual_hull_consistency": 0.88,
+            "visual_hull_gap_frac": 0.022,
+            "symmetry_completion_enable": True,
+            "symmetry_gap_spacing_mult": 1.8,
+            "symmetry_max_added_ratio": 0.35,
+            "symmetry_solid_max_p95_frac": 0.025,
+            "solid_base_erode_iters": 1,
+            "planar_base_cap": bool(prior.planar_base),
+        }
+
+    if cat == "box_container":
+        return {
+            "preserve_holes": True,
+            "visual_hull_surface_fill": True,
+            "visual_hull_consistency": 0.90,
+            "bic_region_void_fill": True,
+            "symmetry_completion_enable": True,
+            "symmetry_gap_spacing_mult": 2.5,
+            "solid_base_erode_iters": 0,
+            "planar_base_cap": bool(prior.planar_base),
+        }
+
+    if cat == "cylinder_vessel":
+        return {
+            "preserve_holes": True,
+            "visual_hull_surface_fill": True,
+            "visual_hull_consistency": 0.88,
+            "visual_hull_gap_frac": 0.024,
+            "bic_region_void_fill": True,
+            "symmetry_completion_enable": True,
+            "symmetry_rotational_orders": [4, 6, 8],
+            "symmetry_gap_spacing_mult": 2.0,
+            "solid_base_erode_iters": 1,
+            "planar_base_cap": bool(prior.planar_base),
+        }
+
+    # General object: gentle verified completion without aggressive assumptions
+    return {
+        "preserve_holes": True,
+        "symmetry_completion_enable": bool(prior.bilateral_axes or prior.rotational_order >= 2),
+        "planar_base_cap": bool(prior.planar_base),
+    }
+
+
+# ---------------------------------------------------------------------------
+# OFFLINE OBJECT-CLASS REFERENCE & GEOMETRY-PRIOR CATALOG (100% OFFLINE)
+# ---------------------------------------------------------------------------
+
+@dataclasses.dataclass
+class ReferencePriorSpec:
+    """Offline class-level geometric & surface prior used for target isolation and interpolation."""
+
+    category: str
+    aliases: tuple[str, ...]
+    surface_type: str
+    allow_through_holes: bool
+    planar_base: bool
+    expected_elongation_range: tuple[float, float]   # e_max / e_mid
+    expected_flatness_range: tuple[float, float]     # e_min / e_max
+    bilateral_axes: tuple[int, ...]
+    rotational_orders: tuple[int, ...]
+    max_hole_edges: int
+    max_hole_area_frac: float
+    max_added_area_ratio: float
+    prefer_smooth_patch: bool
+    template_mesh_path: str | None = None
+    proportion_match_score: float = 1.0
+
+    def to_dict(self) -> dict[str, Any]:
+        return dataclasses.asdict(self)
+
+
+OFFLINE_REFERENCE_CATALOG: dict[str, ReferencePriorSpec] = {
+    "wheel_spoked": ReferencePriorSpec(
+        category="wheel_spoked",
+        aliases=("wheel", "rim", "gear", "ring", "torus", "spoked", "banh xe", "bánh xe", "vành"),
+        surface_type="matte_spoked_rim",
+        allow_through_holes=True,
+        planar_base=False,
+        expected_elongation_range=(0.95, 1.35),
+        expected_flatness_range=(0.15, 0.65),
+        bilateral_axes=(0, 1),
+        rotational_orders=(2, 3, 4, 6),
+        max_hole_edges=18,
+        max_hole_area_frac=0.015,
+        max_added_area_ratio=0.12,
+        prefer_smooth_patch=False,
+    ),
+    "symmetric_object": ReferencePriorSpec(
+        category="symmetric_object",
+        aliases=("mouse", "chuot", "chuột", "car", "shoe", "controller", "ergonomic"),
+        surface_type="glossy_curved",
+        allow_through_holes=False,
+        planar_base=True,
+        expected_elongation_range=(1.20, 2.80),
+        expected_flatness_range=(0.20, 0.65),
+        bilateral_axes=(1,),
+        rotational_orders=(),
+        max_hole_edges=120,
+        max_hole_area_frac=0.18,
+        max_added_area_ratio=0.35,
+        prefer_smooth_patch=True,
+    ),
+    "box_container": ReferencePriorSpec(
+        category="box_container",
+        aliases=("box", "toolbox", "carton", "crate", "case", "cube", "book", "hop", "hộp", "thùng", "sách"),
+        surface_type="planar_box",
+        allow_through_holes=False,
+        planar_base=True,
+        expected_elongation_range=(1.00, 3.00),
+        expected_flatness_range=(0.15, 1.00),
+        bilateral_axes=(0,),
+        rotational_orders=(),
+        max_hole_edges=160,
+        max_hole_area_frac=0.25,
+        max_added_area_ratio=0.35,
+        prefer_smooth_patch=False,
+    ),
+    "cylinder_vessel": ReferencePriorSpec(
+        category="cylinder_vessel",
+        aliases=("bottle", "jar", "cup", "mug", "can", "vase", "cylinder", "chai", "lọ", "cốc", "bình"),
+        surface_type="curved_cylinder",
+        allow_through_holes=False,
+        planar_base=True,
+        expected_elongation_range=(1.00, 3.50),
+        expected_flatness_range=(0.25, 1.00),
+        bilateral_axes=(0, 1),
+        rotational_orders=(4, 6, 8),
+        max_hole_edges=120,
+        max_hole_area_frac=0.20,
+        max_added_area_ratio=0.30,
+        prefer_smooth_patch=True,
+    ),
+    "general_object": ReferencePriorSpec(
+        category="general_object",
+        aliases=("object", "thing", "item", "vat the", "vật thể"),
+        surface_type="general",
+        allow_through_holes=True,
+        planar_base=False,
+        expected_elongation_range=(1.00, 5.00),
+        expected_flatness_range=(0.05, 1.00),
+        bilateral_axes=(),
+        rotational_orders=(),
+        max_hole_edges=24,
+        max_hole_area_frac=0.03,
+        max_added_area_ratio=0.15,
+        prefer_smooth_patch=True,
+    ),
+}
+
+
+def _compute_proportion_match_score(
+    observed_extents: np.ndarray | tuple[float, float, float] | list[float] | None,
+    spec: ReferencePriorSpec,
+) -> float:
+    """Compute [0, 1] compatibility between observed OBB/AABB extents and class prior."""
+    if observed_extents is None:
+        return 1.0
+    ext = np.sort(np.asarray(observed_extents, dtype=np.float64))[::-1]
+    if len(ext) != 3 or ext[0] <= 1.0e-9 or ext[1] <= 1.0e-9:
+        return 0.5
+
+    elong = float(ext[0] / ext[1])
+    flat = float(ext[2] / ext[0])
+
+    def _range_score(val: float, lo: float, hi: float, slack: float = 0.5) -> float:
+        if lo <= val <= hi:
+            return 1.0
+        dist = (lo - val) if val < lo else (val - hi)
+        return float(max(0.0, 1.0 - dist / max(slack, 1.0e-6)))
+
+    s_elong = _range_score(elong, spec.expected_elongation_range[0], spec.expected_elongation_range[1], slack=1.0)
+    s_flat = _range_score(flat, spec.expected_flatness_range[0], spec.expected_flatness_range[1], slack=0.35)
+    return round(float(0.55 * s_elong + 0.45 * s_flat), 4)
+
+
+def lookup_offline_reference_prior(
+    prompt: str,
+    sample_name: str = "",
+    observed_extents: np.ndarray | tuple[float, float, float] | list[float] | None = None,
+    reference_dir: Path | None = None,
+) -> ReferencePriorSpec:
+    """Resolve an offline object-class geometry prior and optional local template mesh.
+
+    100% offline: uses deterministic keyword parsing (EN/VI) against
+    ``OFFLINE_REFERENCE_CATALOG`` and optionally discovers local ``.obj``/``.ply``/``.json``
+    reference entries in ``reference_dir`` (e.g., ``data/reference_catalog/``).
+    """
+    prior = _heuristic_prior(prompt=prompt, sample_name=sample_name, color_names=[], lab_stats={})
+    base_spec = OFFLINE_REFERENCE_CATALOG.get(
+        prior.object_category,
+        OFFLINE_REFERENCE_CATALOG["general_object"],
+    )
+    spec = dataclasses.replace(base_spec)
+
+    # Optional local offline catalog directory lookup (no network calls)
+    if reference_dir is not None:
+        rdir = Path(reference_dir)
+        if rdir.exists() and rdir.is_dir():
+            low_prompt = f"{prompt} {sample_name}".lower()
+            candidates = [spec.category, *spec.aliases]
+            for stem in candidates:
+                clean_stem = re.sub(r"[^a-z0-9_]+", "_", stem.lower()).strip("_")
+                if not clean_stem:
+                    continue
+                for ext in (".obj", ".ply"):
+                    cand_mesh = rdir / f"{clean_stem}{ext}"
+                    if cand_mesh.exists():
+                        spec.template_mesh_path = str(cand_mesh)
+                        break
+                if spec.template_mesh_path is not None:
+                    break
+            # Optional JSON override file per category
+            json_spec = rdir / f"{spec.category}.json"
+            if json_spec.exists():
+                try:
+                    overrides = json.loads(json_spec.read_text(encoding="utf-8"))
+                    if isinstance(overrides, dict):
+                        for key in ("max_hole_edges", "max_hole_area_frac", "max_added_area_ratio", "planar_base", "allow_through_holes"):
+                            if key in overrides:
+                                setattr(spec, key, overrides[key])
+                except Exception:
+                    pass
+            _ = low_prompt
+
+    spec.proportion_match_score = _compute_proportion_match_score(observed_extents, spec)
+    return spec

@@ -1,0 +1,18 @@
+metadata:
+  generated_at: '2026-12-04T01:24:13'
+  best_round: 5
+  best_composite_score: 42.9593
+  adapted_depth_model_dir: models/depth_anything_v2_adapted
+depth:
+  void_fill_pixel_stride: 2
+  void_fill_mask_erode_px: 4
+  void_fill_mvs_radius_px: 5
+  void_fill_min_inlier_ratio: 0.7
+  void_fill_max_grad_rel: 0.024
+  void_fill_rel_depth_tol: 0.032
+  void_fill_max_3d_depth_err_frac: 0.012
+  void_fill_mask_min_consistency: 0.85
+mesh_export:
+  pre_poisson_sor_std_ratio: 2.8
+  mls_outlier_sigma: 2.3
+  normal_smooth_sigma_deg: 24.0

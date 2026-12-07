@@ -13,7 +13,7 @@ import numpy as np
 import open3d as o3d
 from scipy.spatial import cKDTree
 
-from nckh_2.backends.geometry import is_mesh_watertight
+from nckh_2.backends.geometry import _spatial_connected_components, is_mesh_watertight
 
 
 @dataclasses.dataclass
@@ -27,6 +27,13 @@ class RemeshStats:
     tris_after: int
     p95_drift: float
     p95_drift_frac_diag: float
+    corners_snapped: int = 0
+    comps_before: int = 1
+    comps_after: int = 1
+    uvs_preserved: bool = True
+    materials_preserved: bool = True
+    colors_preserved: bool = True
+    geometry_preserved: bool = True
 
 
 def isotropic_remesh(
@@ -36,6 +43,10 @@ def isotropic_remesh(
     feature_angle_deg: float = 35.0,
     adaptive: bool = True,
     preserve_uvs: bool = True,
+    feature_map: Any | None = None,
+    max_drift_frac: float = 0.0,
+    max_triangles_cap: int = 350000,
+    snap_corners: bool = True,
 ) -> tuple[o3d.geometry.TriangleMesh, RemeshStats]:
     """Apply feature-preserving isotropic explicit remeshing via PyMeshLab.
 
@@ -48,9 +59,12 @@ def isotropic_remesh(
         return o3d.geometry.TriangleMesh(mesh), RemeshStats(False, "empty_mesh", 0.0, n_v, n_v, n_t, n_t, 0.0, 0.0)
 
     has_uvs = bool(mesh.has_triangle_uvs() and len(mesh.triangle_uvs) == 3 * n_t)
-    if preserve_uvs and has_uvs:
+    has_mats = bool(mesh.has_triangle_material_ids() and len(mesh.triangle_material_ids) == n_t)
+    if preserve_uvs and (has_uvs or has_mats):
+        reason = "skipped_to_preserve_uvs" if has_uvs else "skipped_to_preserve_materials"
         return o3d.geometry.TriangleMesh(mesh), RemeshStats(
-            False, "skipped_to_preserve_uvs", 0.0, n_v, n_v, n_t, n_t, 0.0, 0.0
+            False, reason, 0.0, n_v, n_v, n_t, n_t, 0.0, 0.0,
+            uvs_preserved=True, materials_preserved=True, colors_preserved=True, geometry_preserved=True,
         )
 
     try:
@@ -65,6 +79,19 @@ def isotropic_remesh(
     diag = max(float(np.linalg.norm(verts_in.max(axis=0) - verts_in.min(axis=0))), 1e-6)
     target_len = float(target_edge_frac) * diag
 
+    # Density safety cap for very large meshes: ensure target_len does not explode triangle count
+    if int(max_triangles_cap) > 0:
+        surf_area = max(float(mesh.get_surface_area()), 1.0e-12)
+        est_tris = surf_area / max(0.433 * target_len * target_len, 1.0e-12)
+        if est_tris > float(max_triangles_cap):
+            target_len = float(np.sqrt(surf_area / (0.433 * float(max_triangles_cap))))
+
+    # When a feature map provides a tighter sharp-edge threshold, respect it in PyMeshLab featuredeg
+    eff_feature_deg = float(feature_angle_deg)
+    if feature_map is not None:
+        fm_thr = float(getattr(feature_map, "sharp_edge_angle_thr_deg", eff_feature_deg))
+        eff_feature_deg = min(eff_feature_deg, fm_thr)
+
     has_colors = bool(mesh.has_vertex_colors() and len(mesh.vertex_colors) == n_v)
     cols_in = np.asarray(mesh.vertex_colors, dtype=np.float64) if has_colors else None
 
@@ -76,9 +103,9 @@ def isotropic_remesh(
         iterations=int(iterations),
         adaptive=bool(adaptive),
         targetlen=pymeshlab.PureValue(target_len),
-        featuredeg=float(feature_angle_deg),
+        featuredeg=eff_feature_deg,
         checksurfdist=True,
-        maxsurfdist=pymeshlab.PureValue(max(1.0 * target_len, 1e-6)),
+        maxsurfdist=pymeshlab.PureValue(max(0.75 * target_len, 1e-6)),
         splitflag=True,
         collapseflag=True,
         swapflag=True,
@@ -117,16 +144,74 @@ def isotropic_remesh(
             False, "reverted_to_preserve_watertightness", round(target_len, 6), n_v, n_v, n_t, n_t, 0.0, 0.0
         )
 
-    # Measure P95 geometric drift against input vertices & transfer vertex colors
-    tree_in = cKDTree(verts_in)
-    dists, idxs = tree_in.query(verts_out, k=1)
-    p95_drift = float(np.percentile(dists, 95)) if len(dists) > 0 else 0.0
+    # Snap closest remeshed vertex to detected sharp corners (within 0.45 * target_len)
+    # so corner sharpness is preserved without introducing foldovers.
+    corners_snapped = 0
+    if (
+        snap_corners
+        and feature_map is not None
+        and len(verts_out) > 0
+        and len(getattr(feature_map, "corner_vertex_mask", [])) == n_v
+        and np.any(feature_map.corner_vertex_mask)
+    ):
+        corner_pts = verts_in[feature_map.corner_vertex_mask]
+        tree_out = cKDTree(verts_out)
+        c_dists, c_idxs = tree_out.query(corner_pts, k=1)
+        snap_tol = 0.45 * target_len
+        used_v: set[int] = set()
+        verts_snap = verts_out.copy()
+        for ci, (cd, vi) in enumerate(zip(c_dists, c_idxs)):
+            v_id = int(vi)
+            if float(cd) <= snap_tol and v_id not in used_v:
+                verts_snap[v_id] = corner_pts[ci]
+                used_v.add(v_id)
+                corners_snapped += 1
+        if corners_snapped > 0:
+            out.vertices = o3d.utility.Vector3dVector(verts_snap)
+            verts_out = verts_snap
+
+    # Measure surface-sampled P95 geometric drift against input surface & transfer vertex colors
+    n_surf = min(max(n_v * 2, 8000), 30000)
+    surf_in = np.asarray(mesh.sample_points_uniformly(number_of_points=n_surf).points, dtype=np.float64)
+    ref_surf_pts = np.vstack([verts_in, surf_in]) if len(surf_in) > 0 else verts_in
+    dists_surf, _ = cKDTree(ref_surf_pts).query(verts_out, k=1)
+    p95_drift = float(np.percentile(dists_surf, 95)) if len(dists_surf) > 0 else 0.0
+    p95_drift_frac = p95_drift / diag
+
+    if float(max_drift_frac) > 0.0 and p95_drift_frac > float(max_drift_frac):
+        return o3d.geometry.TriangleMesh(mesh), RemeshStats(
+            False,
+            f"reverted_drift_exceeded({p95_drift_frac:.4f}>{max_drift_frac:.4f})",
+            round(target_len, 6),
+            n_v,
+            n_v,
+            n_t,
+            n_t,
+            round(p95_drift, 6),
+            round(p95_drift_frac, 6),
+            0,
+        )
 
     if cols_in is not None and len(verts_out) > 0:
-        out.vertex_colors = o3d.utility.Vector3dVector(cols_in[idxs])
+        _, color_idxs = cKDTree(verts_in).query(verts_out, k=1)
+        out.vertex_colors = o3d.utility.Vector3dVector(cols_in[color_idxs])
 
     out.compute_triangle_normals()
     out.compute_vertex_normals()
+
+    _, tc_bef, _ = _spatial_connected_components(verts_in, tris_in)
+    comps_before = len(tc_bef)
+    _, tc_aft, _ = _spatial_connected_components(verts_out, tris_out)
+    comps_after = len(tc_aft)
+
+    colors_ok = (not has_colors) or (out.has_vertex_colors() and len(out.vertex_colors) == len(verts_out))
+    uvs_ok = not has_uvs
+    mats_ok = not has_mats
+    geom_ok = (
+        (comps_after == comps_before)
+        and (not was_watertight or is_mesh_watertight(out))
+        and (p95_drift_frac <= (float(max_drift_frac) if float(max_drift_frac) > 0.0 else 0.03))
+    )
 
     stats = RemeshStats(
         applied=True,
@@ -137,7 +222,14 @@ def isotropic_remesh(
         tris_before=n_t,
         tris_after=len(tris_out),
         p95_drift=round(p95_drift, 6),
-        p95_drift_frac_diag=round(p95_drift / diag, 6),
+        p95_drift_frac_diag=round(p95_drift_frac, 6),
+        corners_snapped=corners_snapped,
+        comps_before=comps_before,
+        comps_after=comps_after,
+        uvs_preserved=uvs_ok,
+        materials_preserved=mats_ok,
+        colors_preserved=colors_ok,
+        geometry_preserved=geom_ok,
     )
     return out, stats
 

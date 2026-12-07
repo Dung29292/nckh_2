@@ -47,6 +47,17 @@ def run(sample_name: str, cfg: dict[str, Any]) -> None:
         except Exception:
             pass
 
+    # Resolve effective target prompt from CLI/config or sample meta.json
+    eff_prompt = str(cfg.get("masking", {}).get("prompt", "") or "").strip()
+    try:
+        from nckh_2.core.types import SampleMetadata
+        sdir_p = paths.sample_dir(sample_name)
+        meta_prompt = str(SampleMetadata.load(sdir_p).prompt or "").strip() if sdir_p.exists() else ""
+        if (not eff_prompt or eff_prompt.lower() in ("object", "box")) and meta_prompt:
+            eff_prompt = meta_prompt
+    except Exception:
+        pass
+
     print(f"[Buoc 5] Tinh chinh, remesh & kiem dinh 6 mat: {raw_obj.name}...")
     report = refine_obj_file(
         raw_obj,
@@ -55,6 +66,8 @@ def run(sample_name: str, cfg: dict[str, Any]) -> None:
         ref_points=ref_points,
         ref_confidence=ref_confidence,
         audit_dir=audit_dir,
+        target_prompt=eff_prompt or None,
+        sample_name=sample_name,
     )
     shutil.copyfile(str(refined_obj), str(main_obj))
     shutil.copyfile(str(refined_obj), str(out_dir / "mesh_refined.obj"))

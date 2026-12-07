@@ -271,6 +271,143 @@ def suppress_mesh_spikes(
     return out, n_spikes
 
 
+def suppress_surface_blisters(
+    mesh: o3d.geometry.TriangleMesh,
+    sigma_threshold: float = 2.8,
+    min_height_frac: float = 0.0025,
+    max_patch_frac: float = 0.015,
+    elongation_max: float = 4.5,
+    smooth_iters: int = 6,
+    protect_boundary: bool = True,
+    max_disp_frac: float = 0.015,
+) -> tuple[o3d.geometry.TriangleMesh, int, int]:
+    """Selectively suppress small compact reconstruction blisters/pits while preserving real creases.
+
+    Distinguishes small localized MVS/Poisson artifacts (bean-like bumps, micro-craters) from
+    genuine geometric details (button seams, edges, handles, ribs) using connected-component
+    size AND 3D eigenvalue elongation ratio:
+      - Extended features (``patch_verts > max_patch_frac * N``) or elongated ridge/groove lines
+        (``lambda_max / lambda_mid > elongation_max``) are preserved untouched.
+      - Open boundary vertices (e.g., thin wheel rims / through-hole edges) are anchored when
+        ``protect_boundary=True`` so spoke geometry is never thinned or collapsed.
+      - Compact small anomaly patches are selectively faired toward the local Taubin reference
+        surface with a 1-ring feather blend and hard ``max_disp_frac * diag`` displacement cap.
+
+    Returns:
+        ``(cleaned_mesh, num_artifact_patches, num_vertices_adjusted)``.
+    """
+    from scipy import sparse
+    from scipy.sparse.csgraph import connected_components
+
+    out = o3d.geometry.TriangleMesh(mesh)
+    verts = np.asarray(out.vertices, dtype=np.float64).copy()
+    tris = np.asarray(out.triangles, dtype=np.int32)
+    n_v = len(verts)
+    if n_v < 100 or len(tris) < 50:
+        return out, 0, 0
+
+    diag = float(np.linalg.norm(verts.max(axis=0) - verts.min(axis=0)))
+    if diag <= 1.0e-6:
+        return out, 0, 0
+
+    # Build symmetric 1-ring adjacency matrix (excluding self-loops)
+    e0 = tris[:, [0, 1]]
+    e1 = tris[:, [1, 2]]
+    e2 = tris[:, [2, 0]]
+    edges = np.vstack([e0, e1, e2])
+    rows = np.concatenate([edges[:, 0], edges[:, 1]])
+    cols = np.concatenate([edges[:, 1], edges[:, 0]])
+    adj = sparse.csr_matrix(
+        (np.ones(len(rows), dtype=np.float64), (rows, cols)),
+        shape=(n_v, n_v),
+    )
+    adj.sum_duplicates()
+    adj.data[:] = 1.0
+    deg = np.asarray(adj.sum(axis=1)).ravel()
+    inv_deg = np.where(deg > 0, 1.0 / np.maximum(deg, 1.0), 0.0)
+    W = sparse.diags(inv_deg) @ adj
+
+    # Volume-preserving Taubin reference surface (preserves global shape & curved domes)
+    ref_mesh = out.filter_smooth_taubin(number_of_iterations=12, lambda_filter=0.45, mu=-0.47)
+    ref_mesh.compute_vertex_normals()
+    v_ref = np.asarray(ref_mesh.vertices, dtype=np.float64)
+    n_ref = np.asarray(ref_mesh.vertex_normals, dtype=np.float64)
+    if len(v_ref) != n_v or len(n_ref) != n_v:
+        return out, 0, 0
+
+    # Signed normal residual relative to smooth reference surface
+    h = np.einsum("ij,ij->i", verts - v_ref, n_ref)
+    abs_h = np.abs(h)
+    med_h = float(np.median(abs_h))
+    mad_h = max(1.4826 * float(np.median(np.abs(abs_h - med_h))), 1.0e-9)
+    thr_h = max(med_h + float(sigma_threshold) * mad_h, float(min_height_frac) * diag)
+
+    cand_mask = abs_h > thr_h
+    if not np.any(cand_mask):
+        return out, 0, 0
+
+    # Connected components among candidate anomaly vertices
+    cand_idx = np.nonzero(cand_mask)[0]
+    sub_adj = adj[cand_idx][:, cand_idx]
+    n_comp, labels = connected_components(sub_adj, directed=False)
+
+    max_patch_verts = max(8, int(round(float(max_patch_frac) * n_v)))
+    artifact_mask = np.zeros(n_v, dtype=bool)
+    n_patches = 0
+
+    for cid in range(n_comp):
+        loc = np.nonzero(labels == cid)[0]
+        cnt = len(loc)
+        if cnt < 3 or cnt > max_patch_verts:
+            continue
+        v_ids = cand_idx[loc]
+        # Compute 3D eigenvalue elongation: elongated crease lines have ev_max / ev_mid > elongation_max
+        p_c = verts[v_ids]
+        p_c = p_c - p_c.mean(axis=0, keepdims=True)
+        ev = np.sort(np.maximum(np.linalg.eigvalsh((p_c.T @ p_c) / float(cnt)), 1.0e-12))
+        elong = float(np.sqrt(ev[2] / ev[1]))
+        if elong > float(elongation_max):
+            # Preserve genuine elongated ridges / button seams / CAD edges
+            continue
+        artifact_mask[v_ids] = True
+        n_patches += 1
+
+    n_adj = int(np.sum(artifact_mask))
+    if n_adj == 0:
+        return out, 0, 0
+
+    # 1-ring feather weights so fairing transitions seamlessly into untouched geometry
+    feather = (W @ artifact_mask.astype(np.float64)) > 0.0
+    weights = np.where(artifact_mask, 1.0, np.where(feather, 0.45, 0.0))
+
+    # Protect open boundary edges (e.g., thin wheel spokes / through-hole rims)
+    if protect_boundary:
+        undir = np.sort(edges, axis=1)
+        ek = undir[:, 0].astype(np.int64) * max(n_v, 1) + undir[:, 1].astype(np.int64)
+        _, first_i, e_cnt = np.unique(ek, return_index=True, return_counts=True)
+        bnd_e = undir[first_i[e_cnt == 1]]
+        if len(bnd_e) > 0:
+            bnd_v = np.zeros(n_v, dtype=bool)
+            bnd_v[bnd_e.ravel()] = True
+            weights = np.where(bnd_v, 0.0, weights)
+
+    # Selective localized Laplacian fairing ONLY on detected artifact patches with hard displacement clamp
+    max_disp = max(float(max_disp_frac) * diag, 1.0e-9)
+    v_cur = verts.copy()
+    for _ in range(max(1, int(smooth_iters))):
+        v_avg = W @ v_cur
+        v_cur = v_cur + (0.65 * weights)[:, None] * (v_avg - v_cur)
+        delta = v_cur - verts
+        d_norm = np.linalg.norm(delta, axis=1, keepdims=True)
+        clamp = np.minimum(1.0, max_disp / np.maximum(d_norm, 1.0e-12))
+        v_cur = verts + delta * clamp
+
+    out.vertices = o3d.utility.Vector3dVector(v_cur)
+    out.compute_triangle_normals()
+    out.compute_vertex_normals()
+    return out, n_patches, n_adj
+
+
 def transfer_observed_detail_residuals(
     smoothed_mesh: o3d.geometry.TriangleMesh,
     observed_points: np.ndarray,
@@ -366,6 +503,9 @@ def taubin_volume_preserving_smooth(
     iterations: int = 10,
     lambda_pos: float = 0.35,
     mu_neg: float = -0.37,
+    feature_map: Any | None = None,
+    sharp_edge_weight: float = 0.12,
+    plane_normal_damping: float = 0.90,
 ) -> o3d.geometry.TriangleMesh:
     """Volume-preserving two-step alternating Taubin smoothing (Section 3.4 of nckh.pdf).
 
@@ -407,13 +547,46 @@ def taubin_volume_preserving_smooth(
     inv_deg = sparse.diags(1.0 / deg, format="csr")
     lap_umbrella = inv_deg @ adj - sparse.eye(n_v, format="csr")
 
+    # Optional feature-aware per-vertex modulation (locks corners, protects sharp edges,
+    # and suppresses normal-direction drift on large detected planar regions)
+    v_weight = np.ones(n_v, dtype=np.float64)
+    plane_normals_v: np.ndarray | None = None
+    planar_interior_mask: np.ndarray | None = None
+    if feature_map is not None and len(getattr(feature_map, "sharp_vertex_mask", [])) == n_v:
+        sharp_m = np.asarray(feature_map.sharp_vertex_mask, dtype=bool)
+        corner_m = np.asarray(feature_map.corner_vertex_mask, dtype=bool)
+        inter_m = np.asarray(feature_map.intersection_vertex_mask, dtype=bool)
+        planar_m = np.asarray(feature_map.planar_vertex_mask, dtype=bool)
+        v_pid = np.asarray(feature_map.vertex_plane_id, dtype=np.int32)
+
+        edge_prot = sharp_m | inter_m
+        v_weight[edge_prot] = float(np.clip(sharp_edge_weight, 0.0, 1.0))
+        v_weight[corner_m] = 0.0
+
+        planar_interior_mask = planar_m & (~edge_prot) & (~corner_m) & (v_pid >= 0)
+        if np.any(planar_interior_mask) and getattr(feature_map, "planes", None):
+            plane_normals_v = np.zeros((n_v, 3), dtype=np.float64)
+            for pl in feature_map.planes:
+                m_pl = planar_interior_mask & (v_pid == pl.plane_id)
+                if np.any(m_pl):
+                    plane_normals_v[m_pl] = np.asarray(pl.normal, dtype=np.float64)
+
+    def _apply_step(v_cur: np.ndarray, scale: float) -> np.ndarray:
+        disp = scale * (lap_umbrella @ v_cur)
+        if plane_normals_v is not None and planar_interior_mask is not None and np.any(planar_interior_mask):
+            # Allow tangential relaxation on large planes while damping normal-direction drift
+            n_pl = plane_normals_v[planar_interior_mask]
+            n_comp = np.einsum("ij,ij->i", disp[planar_interior_mask], n_pl)[:, None] * n_pl
+            disp[planar_interior_mask] = disp[planar_interior_mask] - float(plane_normal_damping) * n_comp
+        return v_cur + v_weight[:, None] * disp
+
     lam = float(lambda_pos)
     mu = float(mu_neg)
     for _ in range(int(iterations)):
         # Pass 1: shrinking filter (lambda > 0)
-        verts = verts + lam * (lap_umbrella @ verts)
+        verts = _apply_step(verts, lam)
         # Pass 2: anti-shrinking inflation filter (mu < -lambda)
-        verts = verts + mu * (lap_umbrella @ verts)
+        verts = _apply_step(verts, mu)
 
     out.vertices = o3d.utility.Vector3dVector(verts)
     if v_colors is not None:
@@ -439,6 +612,9 @@ def drift_monitored_smooth(
     bilateral_sigma_r: float = 0.25,
     bilateral_anchor_weight: float = 0.08,
     vertex_confidence: np.ndarray | None = None,
+    feature_map: Any | None = None,
+    sharp_edge_weight: float = 0.12,
+    plane_normal_damping: float = 0.90,
 ) -> tuple[o3d.geometry.TriangleMesh, dict[str, object]]:
     """Apply volume-preserving smoothing in small micro-batches while bounding P95 geometric drift.
 
@@ -464,6 +640,24 @@ def drift_monitored_smooth(
     stopped_reason = "max_batches_reached"
     p95_drift = 0.0
 
+    # Build per-vertex confidence boost on detected features so bilateral normal smoothing also
+    # strongly anchors corners, sharp edges, and planar intersections.
+    eff_conf = vertex_confidence
+    corner_lock_mask: np.ndarray | None = None
+    if feature_map is not None and len(getattr(feature_map, "sharp_vertex_mask", [])) == len(verts_ref):
+        sharp_m = np.asarray(feature_map.sharp_vertex_mask, dtype=bool)
+        corner_m = np.asarray(feature_map.corner_vertex_mask, dtype=bool)
+        inter_m = np.asarray(feature_map.intersection_vertex_mask, dtype=bool)
+        corner_lock_mask = corner_m
+        base_c = (
+            np.asarray(vertex_confidence, dtype=np.float64).copy()
+            if (vertex_confidence is not None and len(vertex_confidence) == len(verts_ref))
+            else np.full(len(verts_ref), 0.5, dtype=np.float64)
+        )
+        base_c[sharp_m | inter_m] = np.maximum(base_c[sharp_m | inter_m], 0.95)
+        base_c[corner_m] = 1.0
+        eff_conf = base_c
+
     for b_idx in range(1, max(1, int(max_batches)) + 1):
         prev_verts = np.asarray(out.vertices, dtype=np.float64).copy()
         if mode == "bilateral_normal":
@@ -473,18 +667,21 @@ def drift_monitored_smooth(
                 vertex_iter=max(2, int(batch_iters) * 3),
                 sigma_s_scale=bilateral_sigma_s_scale,
                 sigma_r=bilateral_sigma_r,
-                vertex_confidence=vertex_confidence,
+                vertex_confidence=eff_conf,
                 anchor_weight=bilateral_anchor_weight,
             )
         elif mode == "hybrid":
             # Cong thuc tong quat cho canh hon hop (vat cong + vat canh sac):
-            # 1) Taubin nhe khu gon song tren be mat cong (khong teo the tich, an toan voi dinh co lap)
-            # 2) Bilateral normal lam min tiep va giu sac canh goc >= 32 do (neo chat vung w=1.0)
+            # 1) Taubin nhe khu gon song tren be mat cong (bao ve goc/canh/mat phang qua feature_map)
+            # 2) Bilateral normal lam min tiep va giu sac canh goc >= 30 do
             cand = taubin_volume_preserving_smooth(
                 out,
                 iterations=max(1, int(batch_iters) // 2),
                 lambda_pos=float(taubin_lambda),
                 mu_neg=float(taubin_mu),
+                feature_map=feature_map,
+                sharp_edge_weight=sharp_edge_weight,
+                plane_normal_damping=plane_normal_damping,
             )
             cand = bilateral_normal_smooth(
                 cand,
@@ -492,7 +689,7 @@ def drift_monitored_smooth(
                 vertex_iter=max(2, int(batch_iters) * 2),
                 sigma_s_scale=bilateral_sigma_s_scale,
                 sigma_r=bilateral_sigma_r,
-                vertex_confidence=vertex_confidence,
+                vertex_confidence=eff_conf,
                 anchor_weight=bilateral_anchor_weight,
             )
         else:
@@ -501,15 +698,44 @@ def drift_monitored_smooth(
                 iterations=max(1, int(batch_iters)),
                 lambda_pos=float(taubin_lambda),
                 mu_neg=float(taubin_mu),
+                feature_map=feature_map,
+                sharp_edge_weight=sharp_edge_weight,
+                plane_normal_damping=plane_normal_damping,
             )
 
-        cand_verts = np.asarray(cand.vertices, dtype=np.float64)
+        cand_verts = np.asarray(cand.vertices, dtype=np.float64).copy()
+        if corner_lock_mask is not None and np.any(corner_lock_mask):
+            # Strictly preserve detected corner vertices without rounding
+            cand_verts[corner_lock_mask] = verts_ref[corner_lock_mask]
+            cand.vertices = o3d.utility.Vector3dVector(cand_verts)
+
+        # Evaluate displacement globally AND separately on plane, sharp-edge, and corner vertices
+        disp_vec = np.linalg.norm(cand_verts - verts_ref, axis=1)
         dists, _ = tree_ref.query(cand_verts, k=1)
         cand_p95 = float(np.percentile(dists, 95))
         cand_mean = float(np.mean(dists))
 
-        if cand_p95 > max_drift and batches_run > 0:
-            # Revert to previous safe batch so drift stays strictly within budget
+        plane_p95 = edge_p95 = corner_p95 = 0.0
+        if feature_map is not None and len(getattr(feature_map, "sharp_vertex_mask", [])) == len(verts_ref):
+            pl_m = np.asarray(feature_map.planar_vertex_mask, dtype=bool)
+            ed_m = np.asarray(feature_map.sharp_vertex_mask, dtype=bool) | np.asarray(
+                feature_map.intersection_vertex_mask, dtype=bool
+            )
+            co_m = np.asarray(feature_map.corner_vertex_mask, dtype=bool)
+            if np.any(pl_m):
+                plane_p95 = float(np.percentile(disp_vec[pl_m], 95))
+            if np.any(ed_m):
+                edge_p95 = float(np.percentile(disp_vec[ed_m], 95))
+            if np.any(co_m):
+                corner_p95 = float(np.percentile(disp_vec[co_m], 95))
+
+        exceeded = (
+            cand_p95 > max_drift
+            or (edge_p95 > 1.25 * max_drift)
+            or (corner_p95 > 0.5 * max_drift)
+        )
+        if exceeded and batches_run > 0:
+            # Revert to previous safe batch so global & feature-region drift stay strictly within budget
             out.vertices = o3d.utility.Vector3dVector(prev_verts)
             stopped_reason = f"drift_budget_exceeded_at_batch_{b_idx}"
             break
@@ -522,9 +748,12 @@ def drift_monitored_smooth(
             "mean_drift": round(cand_mean, 6),
             "p95_drift": round(cand_p95, 6),
             "p95_drift_frac": round(cand_p95 / diag, 6),
+            "plane_p95_drift": round(plane_p95, 6),
+            "edge_p95_drift": round(edge_p95, 6),
+            "corner_p95_drift": round(corner_p95, 6),
         })
 
-        if cand_p95 > max_drift:
+        if exceeded:
             stopped_reason = f"drift_budget_reached_at_batch_{b_idx}"
             break
 
