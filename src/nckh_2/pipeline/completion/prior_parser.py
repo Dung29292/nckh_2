@@ -573,7 +573,6 @@ def lookup_offline_reference_prior(
     if reference_dir is not None:
         rdir = Path(reference_dir)
         if rdir.exists() and rdir.is_dir():
-            low_prompt = f"{prompt} {sample_name}".lower()
             candidates = [spec.category, *spec.aliases]
             for stem in candidates:
                 clean_stem = re.sub(r"[^a-z0-9_]+", "_", stem.lower()).strip("_")
@@ -597,7 +596,6 @@ def lookup_offline_reference_prior(
                                 setattr(spec, key, overrides[key])
                 except Exception:
                     pass
-            _ = low_prompt
 
     spec.proportion_match_score = _compute_proportion_match_score(observed_extents, spec)
     return spec

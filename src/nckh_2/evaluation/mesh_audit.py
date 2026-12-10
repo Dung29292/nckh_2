@@ -442,8 +442,8 @@ def audit_mesh(
     n_degen = int(np.sum(degen_mask))
 
     finite_ar = ar[np.isfinite(ar)]
-    mean_ar = float(np.mean(finite_ar)) if len(finite_ar) > 0 else float("inf")
-    p95_ar = float(np.percentile(finite_ar, 95)) if len(finite_ar) > 0 else float("inf")
+    mean_ar = float(np.mean(finite_ar)) if len(finite_ar) > 0 else 999.0
+    p95_ar = float(np.percentile(finite_ar, 95)) if len(finite_ar) > 0 else 999.0
     bad_ar_pct = 100.0 * float(np.mean(ar > aspect_ratio_bad_thr))
     min_ang_p05 = float(np.percentile(min_ang, 5))
     bad_ang_pct = 100.0 * float(np.mean(min_ang < min_angle_bad_deg))
@@ -665,3 +665,375 @@ def save_stage_ledger(
     if extra:
         payload["summary"] = extra
     out_json.write_text(json.dumps(payload, indent=2, ensure_ascii=False), encoding="utf-8")
+
+
+def compute_regional_confidence_map(
+    mesh: o3d.geometry.TriangleMesh,
+    ref_points: np.ndarray | None = None,
+    ref_confidence: np.ndarray | None = None,
+    low_conf_threshold: float = 0.45,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Build a per-vertex & 6-side regional confidence/coverage map in [0, 1].
+
+    Combines:
+      1. Local MVS/point-cloud support density & proximity (weighted by ``ref_confidence`` when present).
+      2. 1-ring surface normal consistency (penalizes localized pitting/cauliflower noise).
+    """
+    from scipy import sparse
+
+    verts = np.asarray(mesh.vertices, dtype=np.float64)
+    tris = np.asarray(mesh.triangles, dtype=np.int32)
+    n_v = len(verts)
+    if n_v == 0 or len(tris) == 0:
+        return np.zeros(0, dtype=np.float64), {
+            "num_vertices": 0,
+            "mean_confidence": 0.0,
+            "low_confidence_ratio": 0.0,
+            "low_coverage_sides": [],
+            "high_noise_sides": [],
+            "sides": {},
+        }
+
+    mesh.compute_vertex_normals()
+    v_norms = np.asarray(mesh.vertex_normals, dtype=np.float64)
+    vn_len = np.linalg.norm(v_norms, axis=1, keepdims=True)
+    v_norms = np.divide(v_norms, np.maximum(vn_len, 1.0e-12))
+
+    diag = max(float(np.linalg.norm(verts.max(axis=0) - verts.min(axis=0))), 1.0e-6)
+
+    # 1. Local 1-ring normal consistency in [0, 1]
+    edges = np.vstack([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]])
+    rows = np.concatenate([edges[:, 0], edges[:, 1]])
+    cols = np.concatenate([edges[:, 1], edges[:, 0]])
+    adj = sparse.csr_matrix((np.ones(len(rows), dtype=np.float64), (rows, cols)), shape=(n_v, n_v))
+    adj.sum_duplicates()
+    adj.data[:] = 1.0
+    deg = np.asarray(adj.sum(axis=1)).ravel()
+    inv_deg = np.where(deg > 0, 1.0 / np.maximum(deg, 1.0), 0.0)
+    W = sparse.diags(inv_deg) @ adj
+    n_avg = W @ v_norms
+    norm_consistency = np.clip(np.linalg.norm(n_avg, axis=1), 0.0, 1.0)
+    # 2-ring smoothed normal consistency separates pitted patches from single-edge creases
+    norm_cons_2 = W @ norm_consistency
+
+    # 2. Point-cloud support proximity & local density score in [0, 1]
+    has_ref = ref_points is not None and len(ref_points) >= 10
+    if has_ref:
+        pts_ref = np.asarray(ref_points, dtype=np.float64)
+        tree = cKDTree(pts_ref)
+        k_q = min(6, len(pts_ref))
+        dists, nn_idx = tree.query(verts, k=k_q, workers=-1)
+        if k_q == 1:
+            d_near = np.asarray(dists, dtype=np.float64)
+            d_knn = d_near
+            idx_near = np.asarray(nn_idx, dtype=np.int64)
+        else:
+            d_near = dists[:, 0]
+            d_knn = np.mean(dists, axis=1)
+            idx_near = nn_idx[:, 0]
+
+        # Scale-relative exponential decay: 1.0 when on observed points, drops when > 1.2% diag away
+        prox_score = np.exp(-np.square(d_near / max(0.012 * diag, 1.0e-6)))
+        med_knn = max(float(np.median(d_knn)), 1.0e-6)
+        density_score = np.clip(med_knn / np.maximum(d_knn, 1.0e-6), 0.15, 1.0)
+        support_score = 0.65 * prox_score + 0.35 * density_score
+        if ref_confidence is not None and len(ref_confidence) == len(pts_ref):
+            c_ref = np.clip(np.asarray(ref_confidence, dtype=np.float64), 0.0, 1.0)
+            support_score = support_score * (0.35 + 0.65 * c_ref[idx_near])
+        v_conf = np.clip(0.60 * support_score + 0.40 * np.square(norm_cons_2), 0.0, 1.0)
+    else:
+        support_score = np.ones(n_v, dtype=np.float64)
+        v_conf = np.clip(np.square(norm_cons_2), 0.0, 1.0)
+
+    # 3. Per-direction 6-side regional breakdown
+    axis_vecs = np.asarray([ax for _, ax in SIDE_AXES], dtype=np.float64)
+    side_idx = np.argmax(v_norms @ axis_vecs.T, axis=1)
+    sides_report: dict[str, dict[str, Any]] = {}
+    low_cov_sides: list[str] = []
+    high_noise_sides: list[str] = []
+
+    for si, (s_name, _) in enumerate(SIDE_AXES):
+        sm = side_idx == si
+        cnt = int(np.sum(sm))
+        if cnt == 0:
+            sides_report[s_name] = {
+                "vertices": 0,
+                "mean_confidence": 0.0,
+                "mean_support": 0.0,
+                "mean_normal_consistency": 0.0,
+                "low_confidence_pct": 100.0,
+            }
+            low_cov_sides.append(s_name)
+            continue
+        m_conf = float(np.mean(v_conf[sm]))
+        m_sup = float(np.mean(support_score[sm]))
+        m_nc = float(np.mean(norm_cons_2[sm]))
+        low_pct = 100.0 * float(np.mean(v_conf[sm] < float(low_conf_threshold)))
+        sides_report[s_name] = {
+            "vertices": cnt,
+            "mean_confidence": round(m_conf, 4),
+            "mean_support": round(m_sup, 4),
+            "mean_normal_consistency": round(m_nc, 4),
+            "low_confidence_pct": round(low_pct, 2),
+        }
+        if m_sup < 0.58 or low_pct > 35.0:
+            low_cov_sides.append(s_name)
+        if m_nc < 0.90:
+            high_noise_sides.append(s_name)
+
+    report = {
+        "num_vertices": n_v,
+        "has_reference_points": bool(has_ref),
+        "mean_confidence": round(float(np.mean(v_conf)), 4),
+        "p10_confidence": round(float(np.percentile(v_conf, 10)), 4),
+        "low_confidence_ratio": round(float(np.mean(v_conf < float(low_conf_threshold))), 4),
+        "low_coverage_sides": low_cov_sides,
+        "high_noise_sides": high_noise_sides,
+        "sides": sides_report,
+    }
+    return v_conf, report
+
+
+def evaluate_detail_preservation_guard(
+    before_mesh: o3d.geometry.TriangleMesh,
+    after_mesh: o3d.geometry.TriangleMesh,
+    vertex_confidence: np.ndarray | None = None,
+    high_conf_threshold: float = 0.60,
+    sharp_angle_deg: float = 25.0,
+    max_detail_loss: float = 0.38,
+    min_sharpness_retention: float = 0.58,
+    max_confident_p95_drift_frac: float = 0.025,
+) -> dict[str, Any]:
+    """Evaluate detail preservation on high-confidence regions before vs. after fairing.
+
+    Prevents overly aggressive smoothing/deformation from wiping out valid real edges
+    and planar/stepped features in well-supported regions.
+    """
+    vb = np.asarray(before_mesh.vertices, dtype=np.float64)
+    tb = np.asarray(before_mesh.triangles, dtype=np.int32)
+    va = np.asarray(after_mesh.vertices, dtype=np.float64)
+    ta = np.asarray(after_mesh.triangles, dtype=np.int32)
+    if len(vb) == 0 or len(tb) == 0 or len(va) == 0 or len(ta) == 0:
+        return {"evaluated": False, "passed": True, "reason": "empty_mesh"}
+
+    diag = max(float(np.linalg.norm(vb.max(axis=0) - vb.min(axis=0))), 1.0e-6)
+    if vertex_confidence is not None and len(vertex_confidence) == len(vb):
+        v_conf = np.asarray(vertex_confidence, dtype=np.float64)
+    else:
+        v_conf = np.ones(len(vb), dtype=np.float64)
+
+    high_conf_v = v_conf >= float(high_conf_threshold)
+    if int(np.sum(high_conf_v)) < 20:
+        high_conf_v = np.ones(len(vb), dtype=bool)
+
+    def _mean_sharp_dihedral_deg(
+        verts: np.ndarray,
+        tris: np.ndarray,
+        v_mask: np.ndarray | None = None,
+        thr_deg: float = 25.0,
+    ) -> tuple[float, int]:
+        v0 = verts[tris[:, 0]]
+        v1 = verts[tris[:, 1]]
+        v2 = verts[tris[:, 2]]
+        tn = np.cross(v1 - v0, v2 - v0)
+        tl = np.linalg.norm(tn, axis=1, keepdims=True)
+        tn = np.divide(tn, np.maximum(tl, 1.0e-12))
+
+        e0 = np.sort(tris[:, [0, 1]], axis=1)
+        e1 = np.sort(tris[:, [1, 2]], axis=1)
+        e2 = np.sort(tris[:, [2, 0]], axis=1)
+        all_e = np.vstack([e0, e1, e2])
+        tids = np.tile(np.arange(len(tris), dtype=np.int32), 3)
+        order = np.lexsort((all_e[:, 1], all_e[:, 0]))
+        es = all_e[order]
+        ts = tids[order]
+        same = (es[:-1, 0] == es[1:, 0]) & (es[:-1, 1] == es[1:, 1])
+        idx = np.nonzero(same)[0]
+        if len(idx) == 0:
+            return 0.0, 0
+        e_u = es[idx, 0]
+        e_v = es[idx, 1]
+        if v_mask is not None:
+            keep_m = v_mask[e_u] & v_mask[e_v]
+            idx = idx[keep_m]
+            if len(idx) == 0:
+                return 0.0, 0
+        dots = np.clip(np.sum(tn[ts[idx]] * tn[ts[idx + 1]], axis=1), -1.0, 1.0)
+        angs = np.degrees(np.arccos(dots))
+        sharp = angs >= float(thr_deg)
+        if not np.any(sharp):
+            return 0.0, 0
+        return float(np.mean(angs[sharp])), int(np.sum(sharp))
+
+    sharp_before_deg, n_sharp_before = _mean_sharp_dihedral_deg(vb, tb, high_conf_v, thr_deg=sharp_angle_deg)
+    # Map confident mask to after_mesh if vertex count matches, else evaluate globally
+    if len(va) == len(vb):
+        sharp_after_deg, n_sharp_after = _mean_sharp_dihedral_deg(va, ta, high_conf_v, thr_deg=sharp_angle_deg)
+        disp_conf = np.linalg.norm(va[high_conf_v] - vb[high_conf_v], axis=1)
+        conf_p95_drift = float(np.percentile(disp_conf, 95))
+    else:
+        sharp_after_deg, n_sharp_after = _mean_sharp_dihedral_deg(va, ta, None, thr_deg=sharp_angle_deg)
+        tree_a = cKDTree(va)
+        d_ba, _ = tree_a.query(vb[high_conf_v], k=1, workers=-1)
+        conf_p95_drift = float(np.percentile(d_ba, 95))
+
+    conf_p95_drift_frac = conf_p95_drift / diag
+    if n_sharp_before >= 10 and sharp_before_deg > 1.0:
+        sharpness_retention = float(np.clip(sharp_after_deg / sharp_before_deg, 0.0, 1.5))
+    else:
+        sharpness_retention = 1.0
+
+    # Detail loss score in [0, 1]: penalizes sharpness drop + excessive drift on high-confidence regions
+    sharp_loss = max(0.0, 1.0 - min(1.0, sharpness_retention))
+    drift_pen = min(1.0, conf_p95_drift_frac / max(float(max_confident_p95_drift_frac), 1.0e-6))
+    detail_loss_score = float(np.clip(0.65 * sharp_loss + 0.35 * max(0.0, drift_pen - 0.5) * 0.5, 0.0, 1.0))
+
+    reasons: list[str] = []
+    if sharpness_retention < float(min_sharpness_retention):
+        reasons.append(f"sharpness_retention={sharpness_retention:.3f}<{min_sharpness_retention:.2f}")
+    if detail_loss_score > float(max_detail_loss):
+        reasons.append(f"detail_loss={detail_loss_score:.3f}>{max_detail_loss:.2f}")
+    if conf_p95_drift_frac > float(max_confident_p95_drift_frac):
+        reasons.append(f"conf_p95_drift={conf_p95_drift_frac:.4f}>{max_confident_p95_drift_frac:.4f}")
+
+    return {
+        "evaluated": True,
+        "passed": len(reasons) == 0,
+        "reasons": reasons,
+        "confident_vertices": int(np.sum(high_conf_v)),
+        "sharp_edges_before": n_sharp_before,
+        "sharp_edges_after": n_sharp_after,
+        "sharp_dihedral_before_deg": round(sharp_before_deg, 2),
+        "sharp_dihedral_after_deg": round(sharp_after_deg, 2),
+        "sharpness_retention": round(sharpness_retention, 4),
+        "confident_p95_drift_frac": round(conf_p95_drift_frac, 5),
+        "detail_loss_score": round(detail_loss_score, 4),
+    }
+
+
+def diagnose_sample_upstream_inputs(
+    sample_name: str,
+    sample_dir: Path,
+    output_dir: Path,
+    mesh: o3d.geometry.TriangleMesh | None = None,
+    ref_points: np.ndarray | None = None,
+    ref_confidence: np.ndarray | None = None,
+) -> dict[str, Any]:
+    """Generate a factual upstream diagnostic report across frames, masks, poses, MVS, depth, and mesh."""
+    import csv
+
+    diag: dict[str, Any] = {
+        "sample_name": sample_name,
+        "issues_detected": [],
+        "pose": {},
+        "mask": {},
+        "frames": {},
+        "point_cloud": {},
+        "regional_confidence": {},
+    }
+
+    # 1. Pose & MVS/Depth diagnostics
+    pose_path = output_dir / "pose_diagnostics.json"
+    if pose_path.exists():
+        try:
+            pose_d = json.loads(pose_path.read_text(encoding="utf-8"))
+            diag["pose"] = pose_d
+            if float(pose_d.get("max_angular_gap_deg", 0.0)) > 30.0:
+                diag["issues_detected"].append(
+                    f"missing_viewpoints_angular_gap({pose_d.get('max_angular_gap_deg'):.1f}deg)"
+                )
+            if float(pose_d.get("elevation_span_deg", 0.0)) < 12.0:
+                diag["issues_detected"].append(
+                    f"single_ring_low_elevation_span({pose_d.get('elevation_span_deg'):.1f}deg)"
+                )
+            if int(pose_d.get("fusion_min_num_pixels_used", 3)) <= 2:
+                diag["issues_detected"].append("weak_2view_mvs_fusion_noise_risk")
+            fused_n = max(int(pose_d.get("fused_points", 0)), 1)
+            void_n = int(pose_d.get("depth_void_fill_points_added", 0))
+            diag["point_cloud"]["fused_points"] = fused_n
+            diag["point_cloud"]["depth_void_fill_points_added"] = void_n
+            diag["point_cloud"]["depth_void_fill_ratio_pct"] = round(100.0 * void_n / fused_n, 3)
+        except Exception:
+            pass
+
+    # 2. Mask diagnostics
+    mask_path = output_dir / "mask_diagnostics.json"
+    if mask_path.exists():
+        try:
+            mask_d = json.loads(mask_path.read_text(encoding="utf-8"))
+            diag["mask"] = mask_d
+            if float(mask_d.get("consecutive_iou_min", 1.0)) < 0.25:
+                diag["issues_detected"].append(
+                    f"fast_camera_jump_low_mask_iou(min={mask_d.get('consecutive_iou_min'):.2f})"
+                )
+        except Exception:
+            pass
+
+    # 3. Frame blur & specular glare/highlight check on sampled sharp frames
+    blur_csv = sample_dir / "blur_scores.csv"
+    if blur_csv.exists():
+        try:
+            scores: list[float] = []
+            with blur_csv.open("r", encoding="utf-8", errors="ignore") as f:
+                reader = csv.DictReader(f)
+                for row in reader:
+                    for key in ("laplacian_var", "sharpness", "score", "blur_score"):
+                        if key in row and row[key]:
+                            try:
+                                scores.append(float(row[key]))
+                            except ValueError:
+                                pass
+                            break
+            if scores:
+                arr = np.asarray(scores, dtype=np.float64)
+                diag["frames"]["blur_csv_rows"] = int(len(arr))
+                diag["frames"]["sharpness_p10"] = round(float(np.percentile(arr, 10)), 2)
+                diag["frames"]["sharpness_median"] = round(float(np.median(arr)), 2)
+                diag["frames"]["sharpness_p90"] = round(float(np.percentile(arr, 90)), 2)
+        except Exception:
+            pass
+
+    frames_dir = sample_dir / "frames_sharp"
+    if frames_dir.exists():
+        try:
+            import cv2
+
+            imgs = sorted(list(frames_dir.glob("*.jpg")) + list(frames_dir.glob("*.png")))
+            diag["frames"]["num_sharp_frames"] = len(imgs)
+            if imgs:
+                step = max(1, len(imgs) // 12)
+                glare_ratios: list[float] = []
+                for p in imgs[::step][:12]:
+                    im = cv2.imread(str(p))
+                    if im is None:
+                        continue
+                    hsv = cv2.cvtColor(im, cv2.COLOR_BGR2HSV)
+                    # Specular glare proxy: very high brightness (V >= 242) with low saturation (S <= 35)
+                    glare_mask = (hsv[:, :, 2] >= 242) & (hsv[:, :, 1] <= 35)
+                    glare_ratios.append(float(np.mean(glare_mask)))
+                if glare_ratios:
+                    mean_g = float(np.mean(glare_ratios))
+                    max_g = float(np.max(glare_ratios))
+                    diag["frames"]["specular_glare_mean_pct"] = round(100.0 * mean_g, 2)
+                    diag["frames"]["specular_glare_max_pct"] = round(100.0 * max_g, 2)
+                    if mean_g > 0.04 or max_g > 0.08:
+                        diag["issues_detected"].append(
+                            f"high_specular_glare_frames(mean={100.0 * mean_g:.1f}%,max={100.0 * max_g:.1f}%)"
+                        )
+        except Exception:
+            pass
+
+    # 4. Regional confidence map on mesh + ref_points
+    if mesh is not None and len(mesh.vertices) > 0:
+        _, reg_rep = compute_regional_confidence_map(mesh, ref_points=ref_points, ref_confidence=ref_confidence)
+        diag["regional_confidence"] = reg_rep
+        if reg_rep.get("low_coverage_sides"):
+            diag["issues_detected"].append(
+                f"low_coverage_sides({','.join(reg_rep['low_coverage_sides'])})"
+            )
+        if reg_rep.get("high_noise_sides"):
+            diag["issues_detected"].append(
+                f"high_noise_sides({','.join(reg_rep['high_noise_sides'])})"
+            )
+
+    return diag

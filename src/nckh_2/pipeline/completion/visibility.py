@@ -64,53 +64,11 @@ class CalibratedView:
         return u, v, z
 
 
-def _qvec_to_rotmat(qvec: np.ndarray) -> np.ndarray:
-    qw, qx, qy, qz = qvec
-    return np.array([
-        [1 - 2 * qy * qy - 2 * qz * qz, 2 * qx * qy - 2 * qz * qw, 2 * qx * qz + 2 * qy * qw],
-        [2 * qx * qy + 2 * qz * qw, 1 - 2 * qx * qx - 2 * qz * qz, 2 * qy * qz - 2 * qx * qw],
-        [2 * qx * qz - 2 * qy * qw, 2 * qy * qz + 2 * qx * qw, 1 - 2 * qx * qx - 2 * qy * qy],
-    ], dtype=np.float64)
-
-
-def _read_cameras_bin(path: Path) -> dict[int, tuple[int, int, np.ndarray]]:
-    cams: dict[int, tuple[int, int, np.ndarray]] = {}
-    with path.open("rb") as f:
-        num_cams = struct.unpack("<Q", f.read(8))[0]
-        for _ in range(num_cams):
-            cam_id, model_id, width, height = struct.unpack("<iiQQ", f.read(24))
-            model_name, n_params = _COLMAP_MODEL_PARAMS.get(model_id, ("PINHOLE", 4))
-            params = struct.unpack(f"<{n_params}d", f.read(8 * n_params))
-            if model_name in ("SIMPLE_PINHOLE", "SIMPLE_RADIAL", "RADIAL", "SIMPLE_RADIAL_FISHEYE", "RADIAL_FISHEYE"):
-                fx = fy = params[0]
-                cx, cy = params[1], params[2]
-            else:
-                fx, fy, cx, cy = params[0], params[1], params[2], params[3]
-            K = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
-            cams[cam_id] = (int(width), int(height), K)
-    return cams
-
-
-def _read_images_bin(path: Path) -> list[tuple[str, int, np.ndarray, np.ndarray]]:
-    records: list[tuple[str, int, np.ndarray, np.ndarray]] = []
-    with path.open("rb") as f:
-        num_images = struct.unpack("<Q", f.read(8))[0]
-        for _ in range(num_images):
-            data = struct.unpack("<idddddddi", f.read(64))
-            qvec = np.array(data[1:5], dtype=np.float64)
-            tvec = np.array(data[5:8], dtype=np.float64)
-            cam_id = int(data[8])
-            name_bytes = bytearray()
-            while True:
-                ch = f.read(1)
-                if ch in (b"", b"\x00"):
-                    break
-                name_bytes.extend(ch)
-            name = name_bytes.decode("utf-8", errors="replace")
-            num_pts2d = struct.unpack("<Q", f.read(8))[0]
-            f.seek(num_pts2d * 24, 1)
-            records.append((name, cam_id, _qvec_to_rotmat(qvec), tvec))
-    return records
+from nckh_2.backends.colmap_io import (
+    qvec_to_rotmat as _qvec_to_rotmat,
+    read_cameras_bin as _read_cameras_bin,
+    read_images_bin as _read_images_bin,
+)
 
 
 def load_calibrated_views(sample_dir: Path) -> list[CalibratedView]:

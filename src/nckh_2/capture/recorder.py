@@ -369,9 +369,9 @@ def record_video(name: str | None, cfg: dict[str, Any]) -> str | None:
         trigger_record = key_trigger_record or (action == "REC") or key in (ord("r"), ord("R"))
         trigger_depth = (action == "DEPTH") or key in (ord("d"), ord("D"))
         trigger_grid = (action == "GRID") or key in (ord("g"), ord("G"))
-        trigger_mobile = (action == "MOBILE") or (writer is None and key in (ord("m"), ord("M")))
-        trigger_disconnect = (action == "DISCONNECT_MOBILE") or (writer is None and key in (ord("x"), ord("X")))
-        trigger_cam = (action == "CAM") or (writer is None and key in (ord("c"), ord("C")))
+        trigger_mobile = (writer is None) and ((action == "MOBILE") or key in (ord("m"), ord("M")))
+        trigger_disconnect = (writer is None) and ((action == "DISCONNECT_MOBILE") or key in (ord("x"), ord("X")))
+        trigger_cam = (writer is None) and ((action == "CAM") or key in (ord("c"), ord("C")))
         trigger_quit = (action == "QUIT") or key in (ord("q"), ord("Q"), 27)
 
         if trigger_grid:

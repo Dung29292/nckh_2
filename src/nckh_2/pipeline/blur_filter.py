@@ -257,7 +257,7 @@ def run(sample_name: str, cfg: dict[str, Any]) -> None:
             y1, y2 = int(0.15 * gh), int(0.85 * gh)
             x1, x2 = int(0.20 * gw), int(0.80 * gw)
             roi_flow = flow[y1:y2, x1:x2]
-            mag = float(np.median(np.linalg.norm(roi_flow, axis=2)))
+            mag = float(np.median(np.linalg.norm(roi_flow, axis=2))) / float(max(stride, 1))
             jerk = abs(mag - prev_mag)
             prev_mag = mag
         else:
@@ -333,7 +333,7 @@ def run(sample_name: str, cfg: dict[str, Any]) -> None:
         wr.writerow(["frame_index", "sharpness", "tenengrad", "isotropy", "laplacian_var", "flow_mag", "jerk", "kept"])
         for i in range(len(scores)):
             wr.writerow([
-                i,
+                raw_indices[i],
                 f"{scores[i]:.2f}",
                 f"{tenengrads[i]:.1f}",
                 f"{isotropies[i]:.3f}",

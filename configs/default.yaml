@@ -244,6 +244,8 @@ mesh_export:         # Buoc 4 (Freeform Differential Pipeline: Eq. 6 MLS -> Eq. 
   pre_poisson_stray_filter: true # Strip stray floating specks & orphaned nubs after Visual Hull/MLS/Symmetry
   pre_poisson_sor_std_ratio: 2.8 # Gentle statistical outlier threshold (preserves sparser Visual Hull/Symmetry patches)
   pre_poisson_min_cluster_frac: 0.005 # Drop ONLY tiny disconnected floating islands < 0.5% of main surface points
+  pre_poisson_normal_consistency_deg: 65.0 # Prune divergent/inverted cauliflower noise points before Poisson
+  pre_poisson_density_mad_sigma: 3.5 # Prune sparse floating wisp clusters (MAD over k-NN mean distance)
   watertight_print_repair: true # Direct Poisson watertight repair (solid) & high-res Voxel-SDF (through-holes)
   print_voxel_res: 230          # High-res voxel resolution for through-hole watertight solidification (wheel_01)
   print_shell_frac: 0.0055      # Thin printable wall half-thickness (fraction of diag) for crisp spokes & rim
@@ -344,6 +346,7 @@ completion:              # Hoan thien vung bi che lap theo Prompt + Anh Web (Dep
 
 mesh_refine:             # Buoc 5: Pipeline tinh chinh, remesh & kiem dinh 6 mat tong quat (.obj/.ply)
   auto_run: false               # false: tranh chay lap Buoc 5 khi chay --start 1 --until 5
+  use_learned_profiles: true    # tu dong nap configs/learned_profiles.yaml khi chay Buoc 5
   align_upright: false          # false: bao toan 100% he toa do, scale va vi tri goc
   diagnostics:
     skew_warn_deg: 5.0          # canh bao khi truc chinh PCA/OBB lech > 5 do
@@ -406,6 +409,90 @@ mesh_refine:             # Buoc 5: Pipeline tinh chinh, remesh & kiem dinh 6 mat
     min_proportion_match: 0.25       # Scale back interpolation if observed bbox contradicts prompt prior
     base_z_tol_frac: 0.04            # Bottom-boundary tolerance for flat underside capping (planar_base only)
     reference_dir: "data/reference_catalog" # Optional local offline template/prior directory (0 network calls)
+  pinhole_sealing:
+    enable: false                    # Enabled automatically via learned matte_spoked_rim profile for spoked wheels
+    voxel_res: 160                   # 3D occupancy resolution for micro-pinhole detection
+    close_vox: 2                     # Tiny morphological closing radius (~1.2% diag, preserves large spoke holes)
+    max_pinhole_diam_frac: 0.045     # Seal only tiny pinholes <= 4.5% diag
+    max_pinhole_vol_frac: 0.004      # Cap filled void volume <= 0.4% solid volume
+    smooth_sigma: 0.85               # Gentle SDF smoothing on sealed shell
+  base_seam_smoothing:
+    enable: false                    # Enabled automatically via learned glossy_curved / planar_box profiles
+    band_z_lo_frac: 0.02             # Start transition band 2% above flat base (base itself stays pinned)
+    band_z_hi_frac: 0.16             # End transition band 16% above flat base
+    flat_pin_frac: 0.015             # Strictly pin flat bottom vertices <= 1.5% height
+    max_normal_z: 0.72               # Only smooth lateral wall vertices, never flat horizontal faces
+    iterations: 8                    # Cosine-tapered volume-preserving Taubin iterations
+    max_disp_frac: 0.012             # Hard displacement cap <= 1.2% diag
+  base_lock:
+    enable: false                    # Enabled automatically via learned glossy_curved / planar_box profiles
+    flat_pin_frac: 0.015             # Flat bottom band <= 1.5% height with downward normals
+    normal_z_max: -0.75              # Downward normal threshold identifying flat bottom face
+    align_z0: true                   # Shift flat bottom strictly to Z = 0.0 and freeze during upper-body fairing
+  flank_pitting_cleanup:
+    enable: false                    # Enabled automatically via learned glossy_curved / matte_spoked_rim profiles
+    roughness_sigma: 1.6             # MAD threshold over 2-ring normal dispersion targeting pitted flanks/tails
+    iterations: 10                   # Roughness-weighted volume-preserving Taubin iterations
+    max_disp_frac: 0.018             # Hard displacement cap <= 1.8% diag (preserves silhouette & bbox)
+    flat_pin_frac: 0.015             # Pin flat underside vertices
+    protect_boundary: true           # Protect open borders / through-holes
+    envelope_rings: 8                # Multi-ring smooth local envelope bridging wide flank/dorsal pits
+    envelope_pull: 0.55              # Selective pit/ridge compression pull toward smooth envelope
+    groove_protect_weight: 0.10      # Damping factor protecting continuous structural grooves (cuts/buttons)
+    min_groove_span_frac: 0.08       # Minimum spatial span (fraction of diag) classifying a structural groove
+  bilateral_symmetry_fairing:
+    enable: false                    # Enabled automatically via learned glossy_curved profile (symmetric objects only)
+    symmetry_axis: 1                 # Local mirror axis (1 = Y left-right mirror in canonical frame)
+    blend_strength: 0.50             # Controlled roughness-aware symmetry pull (0..0.85)
+    max_asym_blend_frac: 0.04        # Leave genuine large asymmetric features (> 4% diag) untouched
+    max_disp_frac: 0.018             # Hard per-vertex displacement cap <= 1.8% diag
+    min_symmetry_overlap: 0.78       # Skip completely if global mirror overlap < 78%
+    flat_pin_frac: 0.015
+    post_taubin_iters: 3             # Gentle seam-free Taubin polish on adjusted vertices
+  anisotropic_groove_smoothing:
+    enable: false                    # Enabled automatically via learned glossy_curved profile
+    iterations: 8                    # Tangential smoothing steps along continuous structural groove chains
+    tangential_weight: 0.65          # Smoothing weight along the groove tangent
+    normal_damping: 0.92             # Suppress normal-direction movement so groove depth is preserved
+    max_disp_frac: 0.012             # Hard displacement cap <= 1.2% diag
+    min_groove_span_frac: 0.08       # Minimum spatial span classifying continuous structural grooves
+  cylinder_axisymmetric_fairing:
+    enable: false                    # Enabled automatically via learned curved_cylinder profile (bottles/cans/jars)
+    min_circularity_ratio: 0.70      # Skip non-axisymmetric shapes automatically
+    n_z_bins: 120                    # Per-slice radial profile bins preserving crisp top nozzle steps
+    body_radial_strength: 0.85       # Radial pull recovering cylindrical curvature across bulging/flat patches
+    nozzle_radial_strength: 0.68     # Radial concentricity fairing on stepped top nozzle/cap
+    max_radial_disp_frac: 0.065      # Hard radial displacement cap <= 6.5% diag
+    flat_pin_frac: 0.015             # Strictly freeze flat bottom face (Z = 0)
+    post_taubin_iters: 8             # Post-fairing Taubin polish eliminating vertical patch seams
+  planar_restoration:
+    enable: false                    # Enabled automatically via learned planar_box profile
+    base_strength: 0.65              # Confidence-aware planar flattening strength on supported walls
+    max_planar_dev_frac: 0.032       # Cap deviation <= 3.2% diag so deep real lid recesses/ribs survive
+    max_disp_frac: 0.022             # Hard per-vertex displacement cap <= 2.2% diag
+    min_side_support_ratio: 0.32     # Minimum inlier support required to restore a principal planar side
+    normal_align_cos: 0.82           # Normal alignment threshold grouping planar face vertices
+    flat_pin_frac: 0.015             # Strictly freeze flat bottom face (Z = 0)
+    post_taubin_iters: 4             # Gentle interior Taubin polish locking sharp box edges
+  detail_preservation_guard:
+    enable: false                    # Enabled automatically via learned profiles to guard high-confidence detail
+    high_conf_threshold: 0.60        # Confidence threshold defining valid/well-supported regions
+    sharp_angle_deg: 25.0            # Dihedral angle threshold measuring sharp feature retention
+    max_detail_loss: 0.38            # Max allowed detail loss score on high-confidence regions
+    min_sharpness_retention: 0.58    # Minimum retained sharpness ratio before attenuating/rolling back
+    max_confident_p95_drift_frac: 0.025 # Max allowed P95 drift on high-confidence regions
+  print_ready:
+    enable: false                    # Opt-in --print-ready mode: parametric/symmetric CAD cleanup + 3D-print gate (.stl)
+    wheel_voxel_res: 160             # Analytical SDF resolution for clean spoked wheel reconstruction
+    wheel_smooth_sigma: 0.90         # Smooth filleting on wheel spokes & rim
+    shell_voxel_res: 150             # Smooth-envelope SDF resolution for symmetric curved shells (mouse)
+    shell_symmetry_blend: 0.65       # Controlled bilateral symmetry consensus (0=off, 1=full mirror)
+    shell_smooth_sigma: 1.35         # Anti-cauliflower envelope smoothing sigma
+    box_flatten_strength: 0.70       # Planar face flattening strength for box_container
+    box_max_disp_frac: 0.015         # Hard displacement cap for box flattening
+    ground_z0: true                  # Snap flat base strictly to Z=0 for 3D printing
+    remove_internal_shells: true     # Strip trapped internal cavities/bubbles before slicing
+    export_stl: true                 # Export binary .stl alongside .obj when print_ready is enabled
   remesh:
     enable: true                    # chuan hoa mat do tam giac 6 mat bang PyMeshLab isotropic remeshing
     target_edge_frac: 0.004         # 0.4% bbox_diag preserves crisp ribs, handles & fine contours

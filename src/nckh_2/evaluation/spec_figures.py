@@ -308,7 +308,7 @@ def export_all_specification_figures(
     # -------------------------------------------------------------------------
     # HINH 5: KIEM DINH KY THUAT DA GOC NHIN
     # -------------------------------------------------------------------------
-    fig5 = plt.figure(figsize=(16, 12))
+    fig5 = plt.figure(figsize=(16, 13.5))
     n_target = min(22000, len(mesh.triangles))
     m_dec = mesh.simplify_quadric_decimation(target_number_of_triangles=n_target) if len(mesh.triangles) > 22000 else mesh
     v_d = np.asarray(m_dec.vertices)
@@ -316,29 +316,47 @@ def export_all_specification_figures(
 
     ax5_1 = fig5.add_subplot(221, projection="3d")
     ax5_1.plot_trisurf(v_d[:, 0], v_d[:, 1], v_d[:, 2], triangles=t_d, color="lightgray", alpha=1.0, edgecolor="none", shade=True)
-    ax5_1.set_title(f"Blender Shaded 3D View (Watertight={is_mesh_watertight(mesh)}, {len(v_mesh):,} verts)")
-    ax5_1.view_init(elev=30, azim=-58)
-    ax5_1.set_box_aspect([np.ptp(v_d[:, 0]), np.ptp(v_d[:, 1]), np.ptp(v_d[:, 2])])
+    ax5_1.set_title(
+        f"3D Shaded View ({sample_name} | Watertight={is_mesh_watertight(mesh)}, {len(v_mesh):,} verts)",
+        fontsize=11,
+        pad=14,
+    )
+    ax5_1.set_xlabel("X", labelpad=6, fontsize=9)
+    ax5_1.set_ylabel("Y", labelpad=6, fontsize=9)
+    ax5_1.set_zlabel("Z", labelpad=6, fontsize=9)
+    ax5_1.tick_params(labelsize=8, pad=2)
+    ax5_1.view_init(elev=28, azim=-58)
+    ax5_1.set_box_aspect([max(np.ptp(v_d[:, 0]), 1e-4), max(np.ptp(v_d[:, 1]), 1e-4), max(np.ptp(v_d[:, 2]), 1e-4)])
 
     ax5_2 = fig5.add_subplot(222, projection="3d")
     ax5_2.plot_trisurf(v_d[:, 0], v_d[:, 1], v_d[:, 2], triangles=t_d, color="sandybrown", alpha=1.0, edgecolor="none", shade=True)
-    ax5_2.set_title("Top-Down Oblique Shaded View (U-Handle, Orange Tongue & Lid Pockets)")
+    ax5_2.set_title("Top-Down Oblique Shaded View (Upper Profile & Surface Continuity)", fontsize=11, pad=14)
+    ax5_2.set_xlabel("X", labelpad=6, fontsize=9)
+    ax5_2.set_ylabel("Y", labelpad=6, fontsize=9)
+    ax5_2.set_zlabel("Z", labelpad=6, fontsize=9)
+    ax5_2.tick_params(labelsize=8, pad=2)
     ax5_2.view_init(elev=52, azim=-75)
-    ax5_2.set_box_aspect([np.ptp(v_d[:, 0]), np.ptp(v_d[:, 1]), np.ptp(v_d[:, 2])])
+    ax5_2.set_box_aspect([max(np.ptp(v_d[:, 0]), 1e-4), max(np.ptp(v_d[:, 1]), 1e-4), max(np.ptp(v_d[:, 2]), 1e-4)])
 
     ax5_3 = fig5.add_subplot(223)
     top_v5 = v_mesh[:, 2] > 0.72 * H
     ax5_3.scatter(v_mesh[top_v5, 0], v_mesh[top_v5, 1], c=c_mesh[top_v5] if c_mesh is not None else "orange", s=1.5)
-    ax5_3.set_title("Top Lid View XY (U-Shaped Black Handle, Center Tongue & Side Recesses)")
+    ax5_3.set_title("Top Cross-Section View XY (Upper 28% Z)", fontsize=11, pad=10)
+    ax5_3.set_xlabel("X", fontsize=9)
+    ax5_3.set_ylabel("Y", fontsize=9)
+    ax5_3.tick_params(labelsize=8)
     ax5_3.set_aspect("equal")
 
     ax5_4 = fig5.add_subplot(224)
     front_v5 = v_mesh[:, 1] < 0
     ax5_4.scatter(v_mesh[front_v5, 0], v_mesh[front_v5, 2], c=c_mesh[front_v5] if c_mesh is not None else "gray", s=1.5)
-    ax5_4.set_title("Front View XZ (Latch with Hinge Slots, Recessed Body Panels & Corner Feet)")
+    ax5_4.set_title("Front Elevation View XZ (Y < 0)", fontsize=11, pad=10)
+    ax5_4.set_xlabel("X", fontsize=9)
+    ax5_4.set_ylabel("Z", fontsize=9)
+    ax5_4.tick_params(labelsize=8)
     ax5_4.set_aspect("equal")
 
-    plt.tight_layout()
+    fig5.subplots_adjust(left=0.06, right=0.96, bottom=0.06, top=0.93, wspace=0.22, hspace=0.34)
     fig5.savefig(str(out_dir / "figure5_technical_verification.png"), dpi=160)
     plt.close(fig5)
     print("  -> Saved Figure 5: figure5_technical_verification.png")

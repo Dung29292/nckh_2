@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from datetime import datetime
-from pathlib import Path
 
 from nckh_2.core import paths
 
@@ -37,7 +36,7 @@ def choose_sample(video_file: str = "video.mp4") -> str | None:
 def unique_name(name: str | None) -> str:
     """Tao ten mau duy nhat khong bi trung lap trong data/samples/."""
     if not name:
-        return "box_" + datetime.now().strftime("%Y%m%d_%H%M%S")
+        name = "box_" + datetime.now().strftime("%Y%m%d_%H%M%S")
     base, n = name, 1
     while paths.sample_dir(name).exists():
         n += 1

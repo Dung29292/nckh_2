@@ -375,7 +375,7 @@ def fuse_aligned_depth_voids(
                     d_rel_map = cv2.resize(d_rel_map, (w_img, h_img), interpolation=cv2.INTER_LINEAR)
             else:
                 assert est is not None
-                d_rel_map = est.predict(bgr, out_size=(h_img, w_img))
+                d_rel_map = est.predict(bgr, out_size=(h_img, w_img), normalize=False)
                 if d_rel_map.shape[:2] != (h_img, w_img):
                     d_rel_map = cv2.resize(d_rel_map, (w_img, h_img), interpolation=cv2.INTER_LINEAR)
 
@@ -551,7 +551,10 @@ def fuse_aligned_depth_voids(
     add_col = np.asarray(add_pc.colors, dtype=np.float64)
 
     max_add = int(round(max_added_ratio * float(n_mvs)))
-    if max_add > 0 and len(add_pts) > max_add:
+    if max_added_ratio <= 0.0 or max_add <= 0:
+        stats.elapsed_sec = time.perf_counter() - t0
+        return stats
+    if len(add_pts) > max_add:
         rng = np.random.default_rng(42)
         sel = rng.choice(len(add_pts), size=max_add, replace=False)
         add_pts = add_pts[sel]

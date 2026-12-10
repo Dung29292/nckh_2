@@ -140,6 +140,82 @@ class TestGeometryAndMetrics(unittest.TestCase):
         self.assertEqual(p_jar.object_category, "cylinder_vessel")
         self.assertIn(8, o_jar["symmetry_rotational_orders"])
 
+    def test_circular_angle_span_deg_cases(self):
+        from nckh_2.backends.geometry import compute_circular_angle_span_deg
+
+        # 1. Empty array & single angle & duplicate identical angles
+        self.assertEqual(compute_circular_angle_span_deg([]), (0.0, 360.0))
+        self.assertEqual(compute_circular_angle_span_deg([123.4]), (0.0, 360.0))
+        span_dup, gap_dup = compute_circular_angle_span_deg([90.0, 90.0, 450.0])
+        self.assertAlmostEqual(span_dup, 0.0, places=6)
+        self.assertAlmostEqual(gap_dup, 360.0, places=6)
+
+        # 2. Small arc not crossing 360 deg
+        span_small, gap_small = compute_circular_angle_span_deg([15.0, 22.5, 45.0])
+        self.assertAlmostEqual(span_small, 30.0, places=6)
+        self.assertAlmostEqual(gap_small, 330.0, places=6)
+
+        # 3. Arc crossing 350 -> 10 deg boundary (positive & negative input angles)
+        span_wrap, gap_wrap = compute_circular_angle_span_deg([350.0, 355.0, 0.0, 5.0, 10.0])
+        self.assertAlmostEqual(span_wrap, 20.0, places=6)
+        self.assertAlmostEqual(gap_wrap, 340.0, places=6)
+
+        span_neg, gap_neg = compute_circular_angle_span_deg([-10.0, 10.0])
+        self.assertAlmostEqual(span_neg, 20.0, places=6)
+        self.assertAlmostEqual(gap_neg, 340.0, places=6)
+
+        # 4. Uniformly distributed around full 360-deg circle (36 points, step 10 deg)
+        uniform_angles = np.linspace(0.0, 360.0, 36, endpoint=False)
+        span_full, gap_full = compute_circular_angle_span_deg(uniform_angles)
+        self.assertAlmostEqual(span_full, 350.0, places=6)
+        self.assertAlmostEqual(gap_full, 10.0, places=6)
+        self.assertGreaterEqual(span_full, 0.0)
+        self.assertLessEqual(span_full, 360.0)
+
+    def test_colmap_mask_undistortion_applies_radial_lens_model(self):
+        import struct
+        import tempfile
+        from pathlib import Path
+        import cv2
+        from nckh_2.backends.colmap_io import read_cameras_bin_full, undistort_mask_to_camera
+
+        w, h = 200, 160
+        f, cx, cy, k1 = 180.0, 100.0, 80.0, -0.35
+        with tempfile.TemporaryDirectory() as td:
+            cam_bin = Path(td) / "cameras.bin"
+            with cam_bin.open("wb") as fp:
+                fp.write(struct.pack("<Q", 1))
+                # cam_id=1, model_id=2 (SIMPLE_RADIAL), w, h, params=(f, cx, cy, k1)
+                fp.write(struct.pack("<iiQQ", 1, 2, w, h))
+                fp.write(struct.pack("<4d", f, cx, cy, k1))
+
+            cams = read_cameras_bin_full(cam_bin)
+            self.assertIn(1, cams)
+            raw_cam = cams[1]
+            self.assertEqual(raw_cam["model_name"], "SIMPLE_RADIAL")
+            self.assertAlmostEqual(float(raw_cam["dist_coeffs"][0]), k1, places=6)
+
+            # Create an off-center binary mask block near corner where radial distortion is strong
+            mask = np.zeros((h, w), dtype=np.uint8)
+            mask[15:55, 20:65] = 255
+
+            undist_cam = {
+                "model_name": "PINHOLE",
+                "width": w,
+                "height": h,
+                "K": raw_cam["K"].copy(),
+                "dist_coeffs": np.zeros(4, dtype=np.float64),
+                "is_fisheye": False,
+            }
+            out = undistort_mask_to_camera(mask, raw_cam=raw_cam, undist_cam=undist_cam, target_size=(160, 128))
+            self.assertEqual(out.shape, (128, 160))
+            # Output remains strictly binary (INTER_NEAREST)
+            self.assertTrue(set(np.unique(out).tolist()).issubset({0, 255}))
+            # Must differ measurably from naive linear cv2.resize because k1 = -0.35 bends corner pixels
+            naive = cv2.resize(mask, (160, 128), interpolation=cv2.INTER_NEAREST)
+            diff_px = int(np.sum(out != naive))
+            self.assertGreater(diff_px, 50)
+
 
 if __name__ == "__main__":
     unittest.main()

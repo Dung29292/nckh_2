@@ -15,7 +15,14 @@ from nckh_2.backends.geometry import (
     interpolate_missing_surfaces_with_prior,
     is_mesh_watertight,
     isolate_target_component_by_prompt,
+    seal_micro_pinholes_preserve_through_holes,
 )
+from nckh_2.backends.smoothing import (
+    apply_controlled_bilateral_symmetry_fairing,
+    fair_high_curvature_pitting_and_silhouette,
+    smooth_base_transition_seam,
+)
+from nckh_2.core.config import apply_learned_surface_profile, load_config
 from nckh_2.pipeline.completion.prior_parser import (
     OFFLINE_REFERENCE_CATALOG,
     lookup_offline_reference_prior,
@@ -249,6 +256,316 @@ class TestCumulativeSelfTrainingMemory(unittest.TestCase):
         _, safe, reason, _ = score_and_validate_round(bad_metrics, metrics, SelfTrainConfig())
         self.assertFalse(safe)
         self.assertIn("through-hole", reason)
+
+    def test_base_transition_seam_smoothing_pins_flat_base(self) -> None:
+        mouse = o3d.geometry.TriangleMesh.create_sphere(radius=1.0, resolution=36)
+        v = np.asarray(mouse.vertices, dtype=np.float64).copy()
+        v[:, 0] *= 1.80
+        v[:, 1] *= 1.00
+        v[:, 2] = np.maximum(v[:, 2] * 0.65, 0.0)
+        z_min, z_max = float(v[:, 2].min()), float(v[:, 2].max())
+        dz = z_max - z_min
+        # Inject an artificial horizontal pinch/step seam at z = 0.05..0.14 * dz
+        band = (v[:, 2] >= z_min + 0.05 * dz) & (v[:, 2] <= z_min + 0.14 * dz)
+        v[band, 0] *= 0.92
+        v[band, 1] *= 0.92
+        mouse.vertices = o3d.utility.Vector3dVector(v)
+        mouse.remove_degenerate_triangles()
+        mouse.remove_duplicated_vertices()
+        mouse.compute_triangle_normals()
+        mouse.compute_vertex_normals()
+
+        smoothed, stats = smooth_base_transition_seam(mouse, iterations=8)
+        self.assertTrue(stats["applied"])
+        self.assertGreater(stats["vertices_smoothed"], 10)
+        # Flat underside vertices must remain strictly pinned at z_min
+        vs = np.asarray(smoothed.vertices, dtype=np.float64)
+        bottom_orig = np.asarray(mouse.vertices, dtype=np.float64)[:, 2] <= z_min + 1.0e-6
+        self.assertLess(float(np.max(np.abs(vs[bottom_orig, 2] - z_min))), 1.0e-6)
+
+    def test_learned_remediation_memory_auto_reload(self) -> None:
+        # Verify fresh load_config(apply_learned=True) reloads persisted learned_profiles.yaml
+        cfg_mouse = load_config(apply_learned=True, prompt="white mouse", sample_name="mouse_36")
+        info_m = cfg_mouse.get("_learned_profile_info", {})
+        self.assertTrue(info_m.get("loaded"))
+        self.assertEqual(info_m.get("surface_type"), "glossy_curved")
+        self.assertTrue(cfg_mouse["mesh_refine"]["base_seam_smoothing"]["enable"])
+        self.assertFalse(cfg_mouse["mesh_refine"]["pinhole_sealing"]["enable"])
+
+        cfg_wheel = load_config(apply_learned=True, prompt="3-spoke wheel", sample_name="wheel_01")
+        info_w = cfg_wheel.get("_learned_profile_info", {})
+        self.assertTrue(info_w.get("loaded"))
+        self.assertEqual(info_w.get("surface_type"), "matte_spoked_rim")
+        self.assertTrue(cfg_wheel["mesh_refine"]["pinhole_sealing"]["enable"])
+        self.assertFalse(cfg_wheel["mesh_refine"]["base_seam_smoothing"]["enable"])
+        self.assertTrue(cfg_wheel["mesh_export"]["preserve_holes"])
+
+    def test_micro_pinhole_sealing_preserves_large_torus_through_hole(self) -> None:
+        # Clean torus has a large central through-hole and zero micro-pinholes -> untouched
+        torus = _make_spoked_wheel_mesh(offset_x=0.0)
+        out, stats = seal_micro_pinholes_preserve_through_holes(torus, voxel_res=72, close_vox=2)
+        self.assertFalse(stats["applied"])
+        self.assertEqual(stats["pinholes_sealed"], 0)
+        self.assertTrue(is_mesh_watertight(out))
+
+    def test_flank_pitting_cleanup_reduces_roughness_and_pins_base(self) -> None:
+        mouse = o3d.geometry.TriangleMesh.create_sphere(radius=1.0, resolution=28)
+        v = np.asarray(mouse.vertices, dtype=np.float64).copy()
+        v[:, 0] *= 1.8
+        v[:, 2] = np.maximum(v[:, 2] * 0.65, 0.0)
+        # Inject synthetic pitting along right flank (+Y > 0.75)
+        rng = np.random.default_rng(7)
+        flank = (v[:, 1] > 0.75) & (v[:, 2] > 0.05)
+        v[flank, 1] += rng.normal(0.0, 0.035, size=int(np.sum(flank)))
+        mouse.vertices = o3d.utility.Vector3dVector(v)
+        mouse.remove_degenerate_triangles()
+        mouse.remove_duplicated_vertices()
+
+        out, stats = fair_high_curvature_pitting_and_silhouette(mouse, roughness_sigma=1.2, iterations=10)
+        self.assertTrue(stats["applied"])
+        self.assertGreater(stats["vertices_faired"], 20)
+        self.assertLess(stats["active_roughness_after"], stats["active_roughness_before"])
+        # Flat base remains pinned at Z=0
+        vo = np.asarray(out.vertices, dtype=np.float64)
+        self.assertAlmostEqual(float(vo[:, 2].min()), 0.0, places=5)
+
+    def test_bilateral_symmetry_fairing_balances_one_sided_lump_and_skips_asymmetric(self) -> None:
+        mouse = o3d.geometry.TriangleMesh.create_sphere(radius=1.0, resolution=24)
+        v = np.asarray(mouse.vertices, dtype=np.float64).copy()
+        v[:, 0] *= 1.8
+        v[:, 2] = np.maximum(v[:, 2] * 0.65, 0.0)
+        # Inject a moderate one-sided dorsal lump on +Y side (<= 4% diag)
+        lump = (v[:, 1] > 0.25) & (v[:, 1] < 0.65) & (np.abs(v[:, 0]) < 0.4) & (v[:, 2] > 0.35)
+        v[lump, 2] += 0.08
+        mouse.vertices = o3d.utility.Vector3dVector(v)
+        mouse.remove_degenerate_triangles()
+        mouse.remove_duplicated_vertices()
+
+        out, stats = apply_controlled_bilateral_symmetry_fairing(mouse, symmetry_axis=1, blend_strength=0.60)
+        self.assertTrue(stats["applied"])
+        self.assertGreaterEqual(stats["symmetry_overlap"], 0.85)
+        # Dorsal lump peak should be noticeably pulled down toward the clean opposite side
+        self.assertLess(float(np.asarray(out.vertices)[:, 2].max()), float(v[:, 2].max()) - 0.015)
+
+        # Genuinely asymmetric L-shaped object must be skipped by min_symmetry_overlap guardrail
+        b1 = o3d.geometry.TriangleMesh.create_box(2.0, 0.5, 0.5).subdivide_midpoint(2)
+        b2 = o3d.geometry.TriangleMesh.create_box(0.5, 1.8, 0.5).subdivide_midpoint(2)
+        b2.translate([1.5, 0.5, 0.0])
+        v1, f1 = np.asarray(b1.vertices), np.asarray(b1.triangles)
+        v2, f2 = np.asarray(b2.vertices), np.asarray(b2.triangles) + len(v1)
+        l_mesh = o3d.geometry.TriangleMesh()
+        l_mesh.vertices = o3d.utility.Vector3dVector(np.vstack([v1, v2]))
+        l_mesh.triangles = o3d.utility.Vector3iVector(np.vstack([f1, f2]))
+        _, asym_stats = apply_controlled_bilateral_symmetry_fairing(l_mesh, symmetry_axis=1, min_symmetry_overlap=0.78)
+        self.assertFalse(asym_stats["applied"])
+
+    def test_flat_base_z0_lock_freezes_bottom_during_fairing(self) -> None:
+        from nckh_2.backends.smoothing import (
+            apply_controlled_bilateral_symmetry_fairing,
+            fair_high_curvature_pitting_and_silhouette,
+            lock_and_ground_flat_base,
+        )
+
+        # Build a shifted dome-on-flat-base mouse shell sitting at Z = 0.25
+        mesh = o3d.geometry.TriangleMesh.create_sphere(radius=1.0, resolution=24)
+        v = np.asarray(mesh.vertices, dtype=np.float64).copy()
+        v[:, 0] *= 1.6
+        v[:, 2] = np.maximum(v[:, 2] * 0.65, 0.0) + 0.25
+        # Add deep localized pit on upper flank
+        pit = (v[:, 1] > 0.65) & (np.abs(v[:, 0]) < 0.35) & (v[:, 2] > 0.35)
+        v[pit, 1] -= 0.06
+        mesh.vertices = o3d.utility.Vector3dVector(v)
+        mesh.remove_degenerate_triangles()
+        mesh.remove_duplicated_vertices()
+
+        grounded, base_mask, base_coords, lock_stats = lock_and_ground_flat_base(mesh, align_z0=True)
+        self.assertTrue(lock_stats["applied"])
+        self.assertTrue(np.allclose(base_coords[:, 2], 0.0, atol=1e-9))
+
+        faired, f_stats = fair_high_curvature_pitting_and_silhouette(
+            grounded,
+            roughness_sigma=1.2,
+            iterations=10,
+            envelope_rings=6,
+            envelope_pull=0.60,
+            lock_flat_base_mask=base_mask,
+        )
+        self.assertTrue(f_stats["applied"])
+        sym_out, s_stats = apply_controlled_bilateral_symmetry_fairing(
+            faired,
+            symmetry_axis=1,
+            blend_strength=0.55,
+            lock_flat_base_mask=base_mask,
+        )
+        self.assertTrue(s_stats["applied"])
+        # Flat base must have literally zero drift across both upper-body passes
+        np.testing.assert_allclose(np.asarray(sym_out.vertices)[base_mask], base_coords, atol=1e-9)
+
+    def test_anisotropic_groove_smoothing_preserves_depth_and_locks_base(self) -> None:
+        from nckh_2.backends.smoothing import (
+            lock_and_ground_flat_base,
+            smooth_structural_grooves_anisotropic,
+        )
+
+        # Create a subdivided box with a continuous transverse groove across the top face
+        box = o3d.geometry.TriangleMesh.create_box(2.0, 1.0, 0.6).subdivide_midpoint(3)
+        v = np.asarray(box.vertices, dtype=np.float64).copy()
+        top_groove = (v[:, 2] > 0.59) & (np.abs(v[:, 0] - 1.0) < 0.08)
+        v[top_groove, 2] -= 0.08
+        # Add small jagged X-wobble along the groove vertices
+        rng = np.random.default_rng(7)
+        v[top_groove, 0] += rng.uniform(-0.015, 0.015, size=int(np.sum(top_groove)))
+        box.vertices = o3d.utility.Vector3dVector(v)
+        box.compute_triangle_normals()
+        box.compute_vertex_normals()
+
+        grounded, base_mask, base_coords, _ = lock_and_ground_flat_base(box, align_z0=True)
+        min_z_groove_before = float(np.asarray(grounded.vertices)[top_groove, 2].min())
+
+        out, g_stats = smooth_structural_grooves_anisotropic(
+            grounded,
+            iterations=8,
+            tangential_weight=0.65,
+            normal_damping=0.92,
+            min_groove_span_frac=0.08,
+            lock_flat_base_mask=base_mask,
+        )
+        self.assertTrue(g_stats["applied"])
+        self.assertGreater(g_stats["groove_vertices"], 10)
+        # Groove depth must be preserved (normal damping prevents shallowing)
+        min_z_groove_after = float(np.asarray(out.vertices)[top_groove, 2].min())
+        self.assertLess(abs(min_z_groove_after - min_z_groove_before), 0.015)
+        # Flat base remains strictly locked at Z = 0
+        np.testing.assert_allclose(np.asarray(out.vertices)[base_mask], base_coords, atol=1e-9)
+
+    def test_axisymmetric_cylinder_fairing_repairs_bulge_and_skips_box(self) -> None:
+        from nckh_2.backends.smoothing import (
+            fair_axisymmetric_cylinder_and_nozzle,
+            lock_and_ground_flat_base,
+        )
+
+        # Cylinder with a protruding front bulge patch on +Y side
+        cyl = o3d.geometry.TriangleMesh.create_cylinder(radius=0.30, height=1.20, resolution=48, split=24)
+        cyl.translate([0.0, 0.0, 0.60])
+        v = np.asarray(cyl.vertices, dtype=np.float64).copy()
+        bulge = (v[:, 1] > 0.18) & (np.abs(v[:, 0]) < 0.18) & (v[:, 2] > 0.15) & (v[:, 2] < 1.05)
+        v[bulge, 1] += 0.045
+        cyl.vertices = o3d.utility.Vector3dVector(v)
+        cyl.compute_triangle_normals()
+        cyl.compute_vertex_normals()
+
+        grounded, base_mask, base_coords, _ = lock_and_ground_flat_base(cyl, align_z0=True)
+        out, stats = fair_axisymmetric_cylinder_and_nozzle(
+            grounded,
+            min_circularity_ratio=0.70,
+            body_radial_strength=0.85,
+            max_radial_disp_frac=0.065,
+            lock_flat_base_mask=base_mask,
+        )
+        self.assertTrue(stats["applied"])
+        self.assertLess(stats["body_radial_rmse_after"], stats["body_radial_rmse_before"] * 0.45)
+        np.testing.assert_allclose(np.asarray(out.vertices)[base_mask], base_coords, atol=1e-9)
+
+        # Non-axisymmetric elongated box must be skipped automatically
+        box = o3d.geometry.TriangleMesh.create_box(2.0, 0.7, 1.0).subdivide_midpoint(3)
+        _, box_stats = fair_axisymmetric_cylinder_and_nozzle(box, min_circularity_ratio=0.70)
+        self.assertFalse(box_stats["applied"])
+
+    def test_regional_confidence_map_and_detail_preservation_guard(self) -> None:
+        from nckh_2.evaluation.mesh_audit import (
+            compute_regional_confidence_map,
+            evaluate_detail_preservation_guard,
+        )
+
+        box = o3d.geometry.TriangleMesh.create_box(1.2, 0.8, 0.6).subdivide_midpoint(2)
+        v = np.asarray(box.vertices, dtype=np.float64)
+        # Provide dense reference points ONLY on the +Z top half, leaving bottom/sides sparse
+        ref_pts = v[v[:, 2] > 0.35].copy()
+        v_conf, reg_rep = compute_regional_confidence_map(box, ref_points=ref_pts)
+        self.assertEqual(len(v_conf), len(v))
+        self.assertGreater(reg_rep["sides"]["top_+Z"]["mean_support"], reg_rep["sides"]["bottom_-Z"]["mean_support"])
+        self.assertIn("bottom_-Z", reg_rep["low_coverage_sides"])
+
+        # Identity mesh must pass detail guard with sharpness_retention == 1.0
+        g_ok = evaluate_detail_preservation_guard(box, o3d.geometry.TriangleMesh(box), vertex_confidence=v_conf)
+        self.assertTrue(g_ok["passed"])
+        self.assertGreaterEqual(g_ok["sharpness_retention"], 0.99)
+
+        # Over-smoothed sphere-like collapse of the box must trigger detail guard failure
+        over_smooth = box.filter_smooth_simple(number_of_iterations=20)
+        g_fail = evaluate_detail_preservation_guard(
+            box,
+            over_smooth,
+            vertex_confidence=np.ones(len(v)),
+            min_sharpness_retention=0.75,
+            max_detail_loss=0.25,
+        )
+        self.assertFalse(g_fail["passed"])
+        self.assertGreater(len(g_fail["reasons"]), 0)
+
+    def test_confidence_aware_planar_restoration_flattens_dents_and_keeps_recess(self) -> None:
+        from nckh_2.backends.smoothing import (
+            lock_and_ground_flat_base,
+            restore_planar_faces_confidence_aware,
+        )
+
+        box = o3d.geometry.TriangleMesh.create_box(2.0, 1.0, 0.8).subdivide_midpoint(3)
+        v = np.asarray(box.vertices, dtype=np.float64).copy()
+        rng = np.random.default_rng(13)
+        # Inject moderate dent noise (<= 2% diag) on front -Y wall
+        front_m = (v[:, 1] < 0.01) & (v[:, 2] > 0.08) & (v[:, 2] < 0.72) & (v[:, 0] > 0.15) & (v[:, 0] < 1.85)
+        v[front_m, 1] += rng.uniform(-0.025, 0.025, size=int(np.sum(front_m)))
+        # Inject a deep real top recess (> 5% diag) that must NOT be flattened
+        recess_m = (v[:, 2] > 0.79) & (np.abs(v[:, 0] - 1.0) < 0.25) & (np.abs(v[:, 1] - 0.5) < 0.20)
+        v[recess_m, 2] -= 0.14
+        box.vertices = o3d.utility.Vector3dVector(v)
+        box.compute_triangle_normals()
+        box.compute_vertex_normals()
+
+        grounded, base_mask, base_coords, _ = lock_and_ground_flat_base(box, align_z0=True)
+        # Assign low confidence to noisy front wall so it gets restored strongly
+        v_conf = np.where(front_m, 0.25, 0.85)
+        out, stats = restore_planar_faces_confidence_aware(
+            grounded,
+            vertex_confidence=v_conf,
+            base_strength=0.70,
+            max_planar_dev_frac=0.032,
+            lock_flat_base_mask=base_mask,
+        )
+        self.assertTrue(stats["applied"])
+        front_entry = [p for p in stats["planes_restored"] if p["side"] == "front_-Y"]
+        self.assertEqual(len(front_entry), 1)
+        self.assertLess(front_entry[0]["planar_rmse_after"], front_entry[0]["planar_rmse_before"] * 0.65)
+        # Deep real top recess must be preserved (not pulled flat up to 0.80)
+        self.assertLess(float(np.asarray(out.vertices)[recess_m, 2].min()), 0.70)
+        # Flat base remains strictly locked at Z = 0
+        np.testing.assert_allclose(np.asarray(out.vertices)[base_mask], base_coords, atol=1e-9)
+
+    def test_caution_lessons_persistence_and_auto_reload(self) -> None:
+        from nckh_2.core.config import apply_learned_surface_profile, load_config
+        from nckh_2.pipeline.self_train import load_caution_lessons, record_caution_lesson
+
+        with tempfile.TemporaryDirectory() as tmp:
+            pool_dir = Path(tmp) / "experience_pool"
+            record_caution_lesson(
+                pool_dir,
+                {
+                    "surface_type": "planar_box",
+                    "sample_name": "box_test",
+                    "tag": "low_coverage",
+                    "avoid_setting": "unguarded_smoothing",
+                },
+            )
+            loaded = load_caution_lessons(pool_dir)
+            self.assertEqual(len(loaded), 1)
+            self.assertEqual(loaded[0]["tag"], "low_coverage")
+
+        # Verify real configs/learned_profiles.yaml surfaces caution_lessons and enables detail guard
+        merged, info = apply_learned_surface_profile(load_config(), prompt="storage box", sample_name="box_67")
+        self.assertTrue(info.get("loaded"))
+        self.assertGreaterEqual(len(info.get("caution_lessons", [])), 1)
+        self.assertTrue(merged["mesh_refine"]["detail_preservation_guard"]["enable"])
+        self.assertTrue(merged["mesh_refine"]["planar_restoration"]["enable"])
 
 
 if __name__ == "__main__":

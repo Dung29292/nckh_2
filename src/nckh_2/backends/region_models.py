@@ -202,12 +202,11 @@ def _fit_region_bic(
                 e1 = np.cross(ax, ref_c)
                 e1 /= max(float(np.linalg.norm(e1)), norm_eps)
                 e2 = np.cross(ax, e1)
+                from nckh_2.backends.geometry import compute_circular_angle_span_deg
+
                 rel_c = pts - cyl_cand.anchor[None, :]
-                ang_c = np.sort(np.mod(np.degrees(np.arctan2(rel_c @ e2, rel_c @ e1)), 360.0))
-                gaps_c = np.empty(len(ang_c), dtype=np.float64)
-                gaps_c[:-1] = np.diff(ang_c)
-                gaps_c[-1] = (ang_c[0] + 360.0) - ang_c[-1]
-                arc_span_deg = 360.0 - float(np.max(gaps_c))
+                ang_deg = np.degrees(np.arctan2(rel_c @ e2, rel_c @ e1))
+                arc_span_deg, _ = compute_circular_angle_span_deg(ang_deg)
                 if arc_span_deg >= 60.0:
                     r_cyl = cyl_cand.residual(pts)
                     cyl_rms = float(np.sqrt(np.mean(r_cyl * r_cyl)))

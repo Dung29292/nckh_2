@@ -1862,14 +1862,24 @@ def _filter_pre_poisson_stray_outliers(
         c_pts = np.asarray(cur.points, dtype=np.float64)
         c_nrm = np.asarray(cur.normals, dtype=np.float64)
         k_loc = min(25, len(c_pts))
-        _, nbr_i = _cKDTree(c_pts).query(c_pts, k=k_loc, workers=-1)
+        d_nbr, nbr_i = _cKDTree(c_pts).query(c_pts, k=k_loc, workers=-1)
         nbr_cent = c_pts[nbr_i].mean(axis=1)
         nbr_nrm = c_nrm[nbr_i].mean(axis=1)
         nbr_nl = np.linalg.norm(nbr_nrm, axis=1, keepdims=True)
         nbr_nrm_u = nbr_nrm / np.maximum(nbr_nl, 1.0e-8)
         plane_dev = np.abs(np.einsum("ij,ij->i", c_pts - nbr_cent, nbr_nrm_u))
         n_agree = np.einsum("ij,ij->i", c_nrm, nbr_nrm_u)
+        max_n_deg = float(e.get("pre_poisson_normal_consistency_deg", 65.0))
+        cos_n_thr = float(np.cos(np.deg2rad(np.clip(max_n_deg, 20.0, 120.0))))
         bad_spike = (plane_dev > 0.025 * diag) & (n_agree < 0.25)
+        # Prune inverted/divergent cauliflower wisps & sparse floating noise
+        bad_spike |= (plane_dev > 0.008 * diag) & (n_agree < cos_n_thr)
+        dens_sigma = float(e.get("pre_poisson_density_mad_sigma", 3.5))
+        if dens_sigma > 0.0 and d_nbr.shape[1] >= 4:
+            mean_d = d_nbr[:, 1:].mean(axis=1)
+            med_d = float(np.median(mean_d))
+            mad_d = max(1.4826 * float(np.median(np.abs(mean_d - med_d))), 1.0e-9)
+            bad_spike |= (mean_d > med_d + dens_sigma * mad_d) & (n_agree < 0.70)
 
         # Secondary check for compact isotropic MVS error blobs (high plane deviation + 3D ball scatter)
         cand_blob = np.nonzero((~bad_spike) & (plane_dev > 0.015 * diag))[0]
@@ -1883,7 +1893,7 @@ def _filter_pre_poisson_stray_outliers(
                 if (ev[0] / ev[1]) > 0.35 and n_agree[bi] < 0.65:
                     bad_spike[bi] = True
 
-        if np.any(bad_spike) and int(np.sum(~bad_spike)) >= int(0.95 * len(c_pts)):
+        if np.any(bad_spike) and int(np.sum(~bad_spike)) >= int(0.88 * len(c_pts)):
             n_spk = int(np.sum(bad_spike))
             sel = np.nonzero(~bad_spike)[0]
             keep_idx = keep_idx[sel]
@@ -3069,6 +3079,7 @@ def run(
                         else:
                             point_conf = aug_conf
                         np.save(str(out_dir / "point_confidence.npy"), point_conf)
+                        o3d.io.write_point_cloud(str(clean_ply), pc)
                         print(
                             f"  BIC region void-fill ({fill_info.get('filled_regions', 0)} regions): "
                             f"+{n_added_bic:,} planar/cylindrical gap pts -> {len(aug_pts):,} pts"

@@ -319,80 +319,84 @@ def _detect_box(
     k = min(max(int(cfg_m.get("detect_frames", 6)), 4), n)
     idxs = np.linspace(0, n - 1, k).round().astype(int)
 
-    raw_prompt = cfg_m.get("prompt", "object").strip().lower()
+    raw_prompt = str(cfg_m.get("prompt") or "object").strip().lower() or "object"
     prompts_to_try = [raw_prompt]
     for alt in ["object", "item", "product"]:
         if alt not in raw_prompt and alt not in prompts_to_try:
             prompts_to_try.append(alt)
 
-    box_thresh = float(cfg_m.get("box_threshold", 0.28))
-    text_thresh = float(cfg_m.get("text_threshold", 0.22))
+    box_thresh = float(cfg_m.get("box_threshold", 0.30))
+    text_thresh = float(cfg_m.get("text_threshold", 0.25))
     pad_frac = float(cfg_m.get("box_pad_frac", 0.02))
     pad_bottom = float(cfg_m.get("base_pad_bottom_frac", 0.0))
 
     best = None
     keyframe_boxes: dict[int, list[float]] = {}
+    keyframe_scores: dict[int, float] = {}
     ref_img_size = (1280, 720)
+    min_needed_kf = min(2, n)
 
-    for p_try in prompts_to_try:
-        p_query = p_try if p_try.endswith(".") else f"{p_try}."
-        print(f"[Step 2] Detecting focus box with prompt '{p_try}' across {len(idxs)} keyframes...")
+    try:
+        for p_try in prompts_to_try:
+            p_query = p_try if p_try.endswith(".") else f"{p_try}."
+            print(f"[Step 2] Detecting focus box with prompt '{p_try}' across {len(idxs)} keyframes...")
 
-        for i in tqdm(idxs, desc=f"Step 2a: detect '{p_try}'"):
-            img = Image.open(frames_dir / frame_files[i]).convert("RGB")
-            w_img, h_img = img.size
-            ref_img_size = (w_img, h_img)
-            inputs = processor(images=img, text=p_query, return_tensors="pt").to(device)
-            with torch.no_grad():
-                outputs = model(**inputs)
-            try:
-                result = processor.post_process_grounded_object_detection(
-                    outputs, inputs.input_ids,
-                    box_threshold=box_thresh,
-                    text_threshold=text_thresh,
-                    target_sizes=[img.size[::-1]],
-                )[0]
-            except TypeError:
-                result = processor.post_process_grounded_object_detection(
-                    outputs,
-                    threshold=box_thresh,
-                    text_threshold=text_thresh,
-                    target_sizes=[img.size[::-1]],
-                )[0]
-            if len(result["scores"]) == 0:
-                continue
+            for i in tqdm(idxs, desc=f"Step 2a: detect '{p_try}'"):
+                img = Image.open(frames_dir / frame_files[i]).convert("RGB")
+                w_img, h_img = img.size
+                ref_img_size = (w_img, h_img)
+                inputs = processor(images=img, text=p_query, return_tensors="pt").to(device)
+                with torch.no_grad():
+                    outputs = model(**inputs)
+                try:
+                    result = processor.post_process_grounded_object_detection(
+                        outputs, inputs.input_ids,
+                        box_threshold=box_thresh,
+                        text_threshold=text_thresh,
+                        target_sizes=[img.size[::-1]],
+                    )[0]
+                except TypeError:
+                    result = processor.post_process_grounded_object_detection(
+                        outputs,
+                        threshold=box_thresh,
+                        text_threshold=text_thresh,
+                        target_sizes=[img.size[::-1]],
+                    )[0]
+                if len(result["scores"]) == 0:
+                    continue
 
-            ranked = score_detection_candidates(
-                [b.tolist() for b in result["boxes"]],
-                [float(s) for s in result["scores"]],
-                (w_img, h_img),
-                cfg_m=cfg_m,
-                depth_map=keyframe_depths.get(int(i)) if keyframe_depths else None,
-                depth_weight=depth_weight,
-            )
-            if not ranked:
-                continue
+                ranked = score_detection_candidates(
+                    [b.tolist() for b in result["boxes"]],
+                    [float(s) for s in result["scores"]],
+                    (w_img, h_img),
+                    cfg_m=cfg_m,
+                    depth_map=keyframe_depths.get(int(i)) if keyframe_depths else None,
+                    depth_weight=depth_weight,
+                )
+                if not ranked:
+                    continue
 
-            adj_s, rbx, _raw_s = ranked[0]
-            bw = rbx[2] - rbx[0]
-            bh = rbx[3] - rbx[1]
-            bot_pad = max(pad_frac, 0.035) + pad_bottom
-            pbox = [
-                max(0.0, rbx[0] - (pad_frac + pad_bottom * 0.4) * bw),
-                max(0.0, rbx[1] - max(pad_frac, 0.025) * bh),
-                min(float(w_img), rbx[2] + (pad_frac + pad_bottom * 0.4) * bw),
-                min(float(h_img), rbx[3] + bot_pad * bh),
-            ]
-            if adj_s >= 0.25:
-                keyframe_boxes[int(i)] = pbox
-            if best is None or adj_s > best[0]:
-                best = (adj_s, int(i), pbox, rbx, p_try)
+                adj_s, rbx, _raw_s = ranked[0]
+                bw = rbx[2] - rbx[0]
+                bh = rbx[3] - rbx[1]
+                bot_pad = max(pad_frac, 0.035) + pad_bottom
+                pbox = [
+                    max(0.0, rbx[0] - (pad_frac + pad_bottom * 0.4) * bw),
+                    max(0.0, rbx[1] - max(pad_frac, 0.025) * bh),
+                    min(float(w_img), rbx[2] + (pad_frac + pad_bottom * 0.4) * bw),
+                    min(float(h_img), rbx[3] + bot_pad * bh),
+                ]
+                if adj_s >= 0.25 and adj_s > keyframe_scores.get(int(i), -1.0):
+                    keyframe_boxes[int(i)] = pbox
+                    keyframe_scores[int(i)] = float(adj_s)
+                if best is None or adj_s > best[0]:
+                    best = (adj_s, int(i), pbox, rbx, p_try)
 
-        if best is not None and len(keyframe_boxes) >= 2:
-            break
-
-    del model, processor
-    clear_cuda_cache()
+            if best is not None and len(keyframe_boxes) >= min_needed_kf:
+                break
+    finally:
+        del model, processor
+        clear_cuda_cache()
 
     if best is None:
         raise RuntimeError(
@@ -655,7 +659,12 @@ def run(sample_name: str, cfg: dict[str, Any]) -> None:
         if save_cutouts:
             orig_img = cv2.imread(str(frames_dir / frame_files[frame_idx]))
             if orig_img is not None:
-                cutout = cv2.bitwise_and(orig_img, orig_img, mask=mask)
+                m_cut = (
+                    cv2.resize(mask, (orig_img.shape[1], orig_img.shape[0]), interpolation=cv2.INTER_NEAREST)
+                    if mask.shape[:2] != orig_img.shape[:2]
+                    else mask
+                )
+                cutout = cv2.bitwise_and(orig_img, orig_img, mask=m_cut)
                 cv2.imwrite(str(cutouts_dir / frame_files[frame_idx]), cutout, [cv2.IMWRITE_JPEG_QUALITY, 95])
 
     first_anchor = min(keyframe_boxes.keys())
@@ -665,21 +674,24 @@ def run(sample_name: str, cfg: dict[str, Any]) -> None:
         if str(device).startswith("cuda") and torch.cuda.is_available()
         else nullcontext()
     )
-    with torch.inference_mode(), amp_ctx:
-        for frame_idx, _obj_ids, mask_logits in tqdm(
-            predictor.propagate_in_video(state, start_frame_idx=first_anchor, reverse=False),
-            desc="Buoc 2b: lan truyen xuoi",
-        ):
-            _save(frame_idx, mask_logits)
-        if first_anchor > 0:
+    try:
+        with torch.inference_mode(), amp_ctx:
             for frame_idx, _obj_ids, mask_logits in tqdm(
-                predictor.propagate_in_video(state, start_frame_idx=first_anchor, reverse=True),
-                desc="Buoc 2c: lan truyen nguoc",
+                predictor.propagate_in_video(state, start_frame_idx=first_anchor, reverse=False),
+                desc="Buoc 2b: lan truyen xuoi",
             ):
                 _save(frame_idx, mask_logits)
-
-    shutil.rmtree(vframes_dir, ignore_errors=True)
-    clear_cuda_cache()
+            if first_anchor > 0:
+                for frame_idx, _obj_ids, mask_logits in tqdm(
+                    predictor.propagate_in_video(state, start_frame_idx=first_anchor, reverse=True),
+                    desc="Buoc 2c: lan truyen nguoc",
+                ):
+                    if frame_idx != first_anchor:
+                        _save(frame_idx, mask_logits)
+    finally:
+        del state, predictor
+        shutil.rmtree(vframes_dir, ignore_errors=True)
+        clear_cuda_cache()
 
     # Compute and persist mask quality diagnostics (area coverage, temporal IoU, area/aspect jumps, holes)
     try:

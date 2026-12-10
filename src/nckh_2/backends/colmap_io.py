@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import dataclasses
 import json
-import math
 from pathlib import Path
 import struct
 from typing import Any
@@ -53,6 +52,117 @@ def read_cameras_bin(path: Path) -> dict[int, tuple[int, int, np.ndarray]]:
             K = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
             cams[cam_id] = (int(width), int(height), K)
     return cams
+
+
+def read_cameras_bin_full(path: Path) -> dict[int, dict[str, Any]]:
+    """Read COLMAP cameras.bin including camera model name, intrinsics K, and OpenCV distortion coefficients."""
+    cams: dict[int, dict[str, Any]] = {}
+    with path.open("rb") as f:
+        num_cams = struct.unpack("<Q", f.read(8))[0]
+        for _ in range(num_cams):
+            cam_id, model_id, width, height = struct.unpack("<iiQQ", f.read(24))
+            model_name, n_params = _COLMAP_MODEL_PARAMS.get(model_id, ("PINHOLE", 4))
+            params = struct.unpack(f"<{n_params}d", f.read(8 * n_params))
+            is_fisheye = "FISHEYE" in model_name
+
+            if model_name in ("SIMPLE_PINHOLE", "SIMPLE_RADIAL", "RADIAL", "SIMPLE_RADIAL_FISHEYE", "RADIAL_FISHEYE"):
+                fx = fy = float(params[0])
+                cx, cy = float(params[1]), float(params[2])
+            else:
+                fx, fy, cx, cy = float(params[0]), float(params[1]), float(params[2]), float(params[3])
+
+            if model_name == "SIMPLE_RADIAL":
+                dist = np.array([params[3], 0.0, 0.0, 0.0], dtype=np.float64)
+            elif model_name == "RADIAL":
+                dist = np.array([params[3], params[4], 0.0, 0.0], dtype=np.float64)
+            elif model_name == "OPENCV":
+                dist = np.array([params[4], params[5], params[6], params[7]], dtype=np.float64)
+            elif model_name == "FULL_OPENCV":
+                dist = np.array(params[4:12], dtype=np.float64)
+            elif model_name == "OPENCV_FISHEYE":
+                dist = np.array([params[4], params[5], params[6], params[7]], dtype=np.float64)
+            elif model_name == "SIMPLE_RADIAL_FISHEYE":
+                dist = np.array([params[3], 0.0, 0.0, 0.0], dtype=np.float64)
+            elif model_name == "RADIAL_FISHEYE":
+                dist = np.array([params[3], params[4], 0.0, 0.0], dtype=np.float64)
+            else:
+                dist = np.zeros(4, dtype=np.float64)
+
+            K = np.array([[fx, 0.0, cx], [0.0, fy, cy], [0.0, 0.0, 1.0]], dtype=np.float64)
+            cams[int(cam_id)] = {
+                "model_name": model_name,
+                "width": int(width),
+                "height": int(height),
+                "K": K,
+                "dist_coeffs": dist,
+                "is_fisheye": is_fisheye,
+            }
+    return cams
+
+
+def undistort_mask_to_camera(
+    mask: np.ndarray,
+    raw_cam: dict[str, Any],
+    undist_cam: dict[str, Any] | None = None,
+    target_size: tuple[int, int] | None = None,
+) -> np.ndarray:
+    """Undistort a binary/grayscale mask from raw distorted camera geometry to COLMAP undistorted pinhole geometry.
+
+    Uses ``cv2.initUndistortRectifyMap`` (or ``cv2.fisheye.initUndistortRectifyMap`` for fisheye models)
+    with ``cv2.INTER_NEAREST`` so binary mask edges remain crisp and pixel-aligned with
+    ``dense/images/*.jpg`` across lens distortion and resolution changes.
+    """
+    import cv2
+
+    hm, wm = mask.shape[:2]
+    raw_w = max(int(raw_cam["width"]), 1)
+    raw_h = max(int(raw_cam["height"]), 1)
+    K_raw = np.asarray(raw_cam["K"], dtype=np.float64).copy()
+    if (wm, hm) != (raw_w, raw_h):
+        sx = float(wm) / float(raw_w)
+        sy = float(hm) / float(raw_h)
+        K_raw[0, 0] *= sx
+        K_raw[0, 2] *= sx
+        K_raw[1, 1] *= sy
+        K_raw[1, 2] *= sy
+
+    if undist_cam is not None:
+        uw = max(int(undist_cam["width"]), 1)
+        uh = max(int(undist_cam["height"]), 1)
+        K_new = np.asarray(undist_cam["K"], dtype=np.float64).copy()
+    else:
+        uw, uh = wm, hm
+        K_new = K_raw.copy()
+
+    if target_size is not None:
+        tw, th = max(int(target_size[0]), 1), max(int(target_size[1]), 1)
+        if (tw, th) != (uw, uh):
+            sx_u = float(tw) / float(uw)
+            sy_u = float(th) / float(uh)
+            K_new[0, 0] *= sx_u
+            K_new[0, 2] *= sx_u
+            K_new[1, 1] *= sy_u
+            K_new[1, 2] *= sy_u
+            uw, uh = tw, th
+
+    dist = np.asarray(raw_cam["dist_coeffs"], dtype=np.float64)
+    is_fisheye = bool(raw_cam.get("is_fisheye", False))
+    if is_fisheye:
+        map1, map2 = cv2.fisheye.initUndistortRectifyMap(
+            K_raw, dist[:4], np.eye(3, dtype=np.float64), K_new, (uw, uh), cv2.CV_32FC1
+        )
+    else:
+        map1, map2 = cv2.initUndistortRectifyMap(
+            K_raw, dist, None, K_new, (uw, uh), cv2.CV_32FC1
+        )
+    return cv2.remap(
+        mask,
+        map1,
+        map2,
+        interpolation=cv2.INTER_NEAREST,
+        borderMode=cv2.BORDER_CONSTANT,
+        borderValue=0,
+    )
 
 
 def read_images_bin(path: Path) -> list[tuple[str, int, np.ndarray, np.ndarray]]:
@@ -225,8 +335,8 @@ def estimate_elevation_invariant_up(
         u_len = float(np.linalg.norm(u_mean))
         if u_len > 0.65:
             cam_up = u_mean / u_len
-            if pole_norm > 1.0e-4 and float(np.dot(cam_up, pole)) < 0.0:
-                cam_up = -cam_up
+            # Trust consistent physical OpenCV camera up-vectors (-R^T @ [0,1,0]) directly;
+            # never let a near-orthogonal or slightly negative-elevation pole invert cam_up.
 
         # Pitch- and partial-arc-invariant gravity axis: camera right-axis r_i = R_i^T [1,0,0]
         # remains perpendicular to true vertical regardless of downward camera pitch (0..90 deg)
@@ -349,18 +459,13 @@ def analyze_spherical_trajectory(
     elev_span = elev_max - elev_min
     is_multi_elev = elev_span >= multi_elev_thr
 
-    # Azimuth angles in [-180, 180) deg (exclude near-polar views > 80 deg from azimuth gap)
+    # Azimuth angles in [0, 360) deg (exclude near-polar views > 80 deg from azimuth gap)
+    from nckh_2.backends.geometry import compute_circular_angle_span_deg
+
     non_polar = np.abs(elev_deg) < 80.0
     az_vecs = vecs[non_polar] if int(np.sum(non_polar)) >= 3 else vecs
     az_deg = np.degrees(np.arctan2(az_vecs @ u2, az_vecs @ u1))
-    az_sorted = np.sort(az_deg)
-    if len(az_sorted) >= 2:
-        gaps = np.diff(np.append(az_sorted, az_sorted[0] + 360.0))
-        max_gap = float(np.max(gaps))
-        theta_cov = max(0.0, 360.0 - max_gap)
-    else:
-        max_gap = 360.0
-        theta_cov = 0.0
+    theta_cov, max_gap = compute_circular_angle_span_deg(az_deg)
     has_sig_gap = max_gap >= gap_warn_deg
 
     # Distinguish smooth variable-radius trajectories (e.g., spiral-in) from abrupt radial outliers

@@ -1,18 +1,371 @@
 metadata:
-  generated_at: '2026-12-04T01:24:13'
-  best_round: 5
-  best_composite_score: 42.9593
+  generated_at: '2026-12-07T13:02:16'
+  best_round: 0
+  best_composite_score: 39.8901
   adapted_depth_model_dir: models/depth_anything_v2_adapted
+  pool_surface_counts:
+    planar_box: 9
+    glossy_curved: 16
+  updated_with_print_ready_at: '2026-12-07T16:48:18'
 depth:
-  void_fill_pixel_stride: 2
+  void_fill_pixel_stride: 3
   void_fill_mask_erode_px: 4
-  void_fill_mvs_radius_px: 5
-  void_fill_min_inlier_ratio: 0.7
-  void_fill_max_grad_rel: 0.024
-  void_fill_rel_depth_tol: 0.032
+  void_fill_mvs_radius_px: 6
+  void_fill_min_inlier_ratio: 0.75
+  void_fill_max_grad_rel: 0.025
+  void_fill_rel_depth_tol: 0.03
   void_fill_max_3d_depth_err_frac: 0.012
   void_fill_mask_min_consistency: 0.85
 mesh_export:
   pre_poisson_sor_std_ratio: 2.8
-  mls_outlier_sigma: 2.3
+  mls_outlier_sigma: 2.5
   normal_smooth_sigma_deg: 24.0
+surface_profiles:
+  planar_box:
+    clips_learned:
+    - book_01
+    - box_01
+    - box_02
+    - box_03
+    - box_67
+    avg_inlier_ratio: 0.3132
+    avg_rel_depth_err: 0.0226
+    avg_roughness_deg: 2.349
+    depth:
+      void_fill_pixel_stride: 3
+      void_fill_mask_erode_px: 4
+      void_fill_mvs_radius_px: 6
+      void_fill_min_inlier_ratio: 0.75
+      void_fill_max_grad_rel: 0.025
+      void_fill_rel_depth_tol: 0.03
+      void_fill_max_3d_depth_err_frac: 0.012
+      void_fill_mask_min_consistency: 0.85
+    mesh_export:
+      pre_poisson_sor_std_ratio: 2.8
+      mls_outlier_sigma: 2.5
+      normal_smooth_sigma_deg: 24.0
+      planar_base_cap: true
+      bic_region_void_fill: true
+      pre_poisson_normal_consistency_deg: 65.0
+    mesh_refine:
+      target_isolation:
+        enable: true
+      missing_surface_interpolation:
+        enable: true
+      pinhole_sealing:
+        enable: false
+      base_lock:
+        enable: true
+        flat_pin_frac: 0.012
+        normal_z_max: -0.75
+        align_z0: true
+      planar_restoration:
+        enable: true
+        base_strength: 0.65
+        max_planar_dev_frac: 0.032
+        max_disp_frac: 0.022
+        min_side_support_ratio: 0.32
+        normal_align_cos: 0.82
+        flat_pin_frac: 0.012
+        post_taubin_iters: 4
+      detail_preservation_guard:
+        enable: true
+        high_conf_threshold: 0.6
+        sharp_angle_deg: 25.0
+        max_detail_loss: 0.35
+        min_sharpness_retention: 0.62
+        max_confident_p95_drift_frac: 0.02
+      base_seam_smoothing:
+        enable: true
+        band_z_lo_frac: 0.015
+        band_z_hi_frac: 0.1
+        flat_pin_frac: 0.012
+        iterations: 5
+        max_disp_frac: 0.008
+      print_ready:
+        box_flatten_strength: 0.7
+        box_max_disp_frac: 0.015
+        ground_z0: true
+        remove_internal_shells: true
+        export_stl: true
+      cleanup:
+        suppress_blisters: true
+        blister_sigma_threshold: 2.5
+        blister_min_height_frac: 0.002
+        blister_protect_boundary: true
+  curved_cylinder:
+    clips_learned:
+    - jar_01
+    - jar_36
+    avg_inlier_ratio: 0.7673
+    avg_rel_depth_err: 0.03481
+    avg_roughness_deg: null
+    depth:
+      void_fill_pixel_stride: 3
+      void_fill_mask_erode_px: 4
+      void_fill_mvs_radius_px: 6
+      void_fill_min_inlier_ratio: 0.75
+      void_fill_max_grad_rel: 0.025
+      void_fill_rel_depth_tol: 0.03
+      void_fill_max_3d_depth_err_frac: 0.012
+      void_fill_mask_min_consistency: 0.85
+    mesh_export:
+      pre_poisson_sor_std_ratio: 2.8
+      mls_outlier_sigma: 2.5
+      normal_smooth_sigma_deg: 24.0
+      planar_base_cap: true
+      pre_poisson_normal_consistency_deg: 62.0
+      pre_poisson_density_mad_sigma: 3.2
+    mesh_refine:
+      target_isolation:
+        enable: true
+      missing_surface_interpolation:
+        enable: true
+      pinhole_sealing:
+        enable: true
+        voxel_res: 192
+        close_vox: 2
+        max_pinhole_diam_frac: 0.065
+        max_pinhole_vol_frac: 0.015
+        smooth_sigma: 0.9
+      remesh:
+        enable: true
+        preserve_uvs: false
+        target_edge_frac: 0.005
+        iterations: 3
+        feature_angle_deg: 28.0
+        adaptive: true
+      base_lock:
+        enable: true
+        flat_pin_frac: 0.015
+        normal_z_max: -0.75
+        align_z0: true
+      flank_pitting_cleanup:
+        enable: true
+        roughness_sigma: 1.25
+        iterations: 16
+        max_disp_frac: 0.028
+        flat_pin_frac: 0.015
+        protect_boundary: true
+        envelope_rings: 10
+        envelope_pull: 0.65
+        groove_protect_weight: 0.12
+        min_groove_span_frac: 0.08
+      cylinder_axisymmetric_fairing:
+        enable: true
+        min_circularity_ratio: 0.7
+        n_z_bins: 120
+        body_radial_strength: 0.92
+        nozzle_radial_strength: 0.78
+        max_radial_disp_frac: 0.065
+        flat_pin_frac: 0.015
+        post_taubin_iters: 12
+      base_seam_smoothing:
+        enable: true
+        band_z_lo_frac: 0.02
+        band_z_hi_frac: 0.18
+        flat_pin_frac: 0.015
+        iterations: 10
+        max_disp_frac: 0.018
+      detail_preservation_guard:
+        enable: true
+        high_conf_threshold: 0.6
+        sharp_angle_deg: 25.0
+        max_detail_loss: 0.4
+        min_sharpness_retention: 0.55
+        max_confident_p95_drift_frac: 0.035
+      cleanup:
+        suppress_blisters: true
+        blister_sigma_threshold: 2.2
+        blister_min_height_frac: 0.0018
+        blister_max_patch_frac: 0.025
+        blister_elongation_max: 4.0
+        blister_smooth_iters: 8
+        blister_protect_boundary: true
+        blister_max_disp_frac: 0.018
+  glossy_curved:
+    clips_learned:
+    - mouse_01
+    - mouse_02
+    - mouse_36
+    avg_inlier_ratio: 0.5651
+    avg_rel_depth_err: 0.01522
+    avg_roughness_deg: 3.163
+    depth:
+      void_fill_pixel_stride: 3
+      void_fill_mask_erode_px: 4
+      void_fill_mvs_radius_px: 6
+      void_fill_min_inlier_ratio: 0.75
+      void_fill_max_grad_rel: 0.025
+      void_fill_rel_depth_tol: 0.03
+      void_fill_max_3d_depth_err_frac: 0.012
+      void_fill_mask_min_consistency: 0.85
+    mesh_export:
+      pre_poisson_sor_std_ratio: 2.8
+      mls_outlier_sigma: 2.5
+      normal_smooth_sigma_deg: 24.0
+      planar_base_cap: true
+      symmetry_completion_enable: true
+      pre_poisson_normal_consistency_deg: 62.0
+      pre_poisson_density_mad_sigma: 3.2
+    mesh_refine:
+      target_isolation:
+        enable: true
+      missing_surface_interpolation:
+        enable: true
+      pinhole_sealing:
+        enable: false
+      base_lock:
+        enable: true
+        flat_pin_frac: 0.015
+        normal_z_max: -0.75
+        align_z0: true
+      base_seam_smoothing:
+        enable: true
+        band_z_lo_frac: 0.02
+        band_z_hi_frac: 0.16
+        flat_pin_frac: 0.015
+        iterations: 8
+        max_disp_frac: 0.012
+      flank_pitting_cleanup:
+        enable: true
+        roughness_sigma: 1.2
+        iterations: 16
+        max_disp_frac: 0.028
+        flat_pin_frac: 0.015
+        protect_boundary: true
+        envelope_rings: 10
+        envelope_pull: 0.65
+        groove_protect_weight: 0.08
+        min_groove_span_frac: 0.08
+      bilateral_symmetry_fairing:
+        enable: true
+        symmetry_axis: 1
+        blend_strength: 0.58
+        max_asym_blend_frac: 0.045
+        max_disp_frac: 0.024
+        min_symmetry_overlap: 0.78
+        flat_pin_frac: 0.015
+        post_taubin_iters: 5
+      anisotropic_groove_smoothing:
+        enable: true
+        iterations: 10
+        tangential_weight: 0.65
+        normal_damping: 0.92
+        max_disp_frac: 0.012
+        min_groove_span_frac: 0.08
+      detail_preservation_guard:
+        enable: true
+        high_conf_threshold: 0.6
+        sharp_angle_deg: 25.0
+        max_detail_loss: 0.38
+        min_sharpness_retention: 0.58
+        max_confident_p95_drift_frac: 0.025
+      print_ready:
+        shell_voxel_res: 150
+        shell_symmetry_blend: 0.65
+        shell_smooth_sigma: 1.35
+        ground_z0: true
+        remove_internal_shells: true
+        export_stl: true
+      cleanup:
+        suppress_blisters: true
+        blister_sigma_threshold: 2.2
+        blister_min_height_frac: 0.0018
+        blister_max_patch_frac: 0.02
+        blister_elongation_max: 3.8
+        blister_smooth_iters: 8
+        blister_protect_boundary: true
+        blister_max_disp_frac: 0.015
+  matte_spoked_rim:
+    clips_learned:
+    - wheel_01
+    avg_inlier_ratio: 0.0
+    avg_rel_depth_err: 0.01987
+    avg_roughness_deg: 3.87
+    depth:
+      void_fill_pixel_stride: 3
+      void_fill_mask_erode_px: 4
+      void_fill_mvs_radius_px: 6
+      void_fill_min_inlier_ratio: 0.75
+      void_fill_max_grad_rel: 0.025
+      void_fill_rel_depth_tol: 0.03
+      void_fill_max_3d_depth_err_frac: 0.012
+      void_fill_mask_min_consistency: 0.85
+    mesh_export:
+      pre_poisson_sor_std_ratio: 2.8
+      mls_outlier_sigma: 2.5
+      normal_smooth_sigma_deg: 24.0
+      preserve_holes: true
+      planar_base_cap: false
+      visual_hull_surface_fill: false
+      pre_poisson_normal_consistency_deg: 60.0
+      pre_poisson_density_mad_sigma: 3.2
+    mesh_refine:
+      target_isolation:
+        enable: true
+      missing_surface_interpolation:
+        enable: true
+      pinhole_sealing:
+        enable: true
+        voxel_res: 160
+        close_vox: 2
+        max_pinhole_diam_frac: 0.045
+        max_pinhole_vol_frac: 0.004
+        smooth_sigma: 0.85
+      base_seam_smoothing:
+        enable: false
+      flank_pitting_cleanup:
+        enable: true
+        roughness_sigma: 1.8
+        iterations: 8
+        max_disp_frac: 0.015
+        protect_boundary: true
+        envelope_rings: 4
+        envelope_pull: 0.30
+        groove_protect_weight: 0.15
+        min_groove_span_frac: 0.08
+      bilateral_symmetry_fairing:
+        enable: false
+      anisotropic_groove_smoothing:
+        enable: false
+      print_ready:
+        wheel_voxel_res: 160
+        wheel_smooth_sigma: 0.9
+        ground_z0: true
+        remove_internal_shells: true
+        export_stl: true
+      cleanup:
+        suppress_blisters: true
+        blister_sigma_threshold: 2.3
+        blister_min_height_frac: 0.002
+        blister_max_patch_frac: 0.02
+        blister_elongation_max: 4.0
+        blister_smooth_iters: 8
+        blister_protect_boundary: true
+        blister_max_disp_frac: 0.015
+caution_lessons:
+- surface_type: planar_box
+  sample_name: box_67
+  tag: low_coverage
+  severity: high
+  trigger: large_angular_gap(96.7deg) + narrow_elevation_span(3.4deg) + fusion_min_num_pixels=2
+  avoid_setting: aggressive_global_smoothing_without_planar_cap_or_detail_guard
+  remediation: Enable confidence-aware planar_restoration (max_planar_dev_frac=0.032) + detail_preservation_guard
+    (min_sharpness_retention=0.62) so real lid grooves/edges survive while noisy dented walls flatten.
+- surface_type: curved_cylinder
+  sample_name: jar_36
+  tag: high_noise
+  severity: high
+  trigger: narrow_elevation_span(7.0deg) + low_temporal_mask_iou(min=0.11) + glossy_front_mvs_void
+  avoid_setting: unguarded_radial_pull_without_nozzle_overhang_clamp_and_pinhole_sealing
+  remediation: Enable pinhole_sealing + isotropic remesh (preserve_uvs=false) + confidence-modulated
+    cylinder_axisymmetric_fairing with nozzle overhang clamp + detail_preservation_guard.
+- surface_type: glossy_curved
+  sample_name: mouse_36
+  tag: detail_loss_guard
+  severity: medium
+  trigger: specular_flank_pitting + button_groove_erosion_risk
+  avoid_setting: isotropic_high_drift_smoothing_across_structural_grooves
+  remediation: Separate continuous structural grooves from localized pits, lock flat base Z=0, and
+    enforce detail_preservation_guard on high-confidence regions.

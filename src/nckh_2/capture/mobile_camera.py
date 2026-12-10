@@ -346,7 +346,7 @@ class MobileVideoCapture:
             except Exception:
                 pass
 
-        self.set_recording_state(self._recording_state)
+        self.set_recording_state(self._recording_state, clear_queue=False)
 
         try:
             while not self._stop_event.is_set() and ws.connected:
@@ -483,7 +483,7 @@ class MobileVideoCapture:
 
     def get_live_preview(self) -> np.ndarray | None:
         with self._frame_cond:
-            return self._latest_frame
+            return self._latest_frame.copy() if self._latest_frame is not None else None
 
     def pop_recorded_frames(self) -> list[np.ndarray]:
         with self._frame_cond:
@@ -493,9 +493,9 @@ class MobileVideoCapture:
             self._record_queue.clear()
             return frames
 
-    def set_recording_state(self, recording: bool) -> None:
+    def set_recording_state(self, recording: bool, clear_queue: bool = True) -> None:
         self._recording_state = bool(recording)
-        if self._recording_state:
+        if self._recording_state and clear_queue:
             with self._frame_cond:
                 self._record_queue.clear()
         with self._ws_lock:

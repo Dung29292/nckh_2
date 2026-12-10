@@ -16,8 +16,37 @@ except Exception:
 
 
 # ---------------------------------------------------------------------------
-# DIAGNOSTICS & ATTRIBUTE-SAFE HELPERS
+# CIRCULAR ANGULAR SPAN & DIAGNOSTICS / ATTRIBUTE-SAFE HELPERS
 # ---------------------------------------------------------------------------
+
+def compute_circular_angle_span_deg(
+    angles: np.ndarray | list[float] | tuple[float, ...],
+) -> tuple[float, float]:
+    """Compute circular angular coverage span and largest angular gap on [0, 360) degrees.
+
+    Uses branch-cut-free largest-gap geometry:
+      1. Normalize angles into [0, 360) and sort ascending.
+      2. Compute adjacent gaps ``np.diff(sorted_angles)`` and the wrap-around gap
+         ``360.0 - (sorted_angles[-1] - sorted_angles[0])``.
+      3. ``max_gap = max(max_diff, wrap_gap)``.
+      4. ``angle_span = clip(360.0 - max_gap, 0.0, 360.0)``.
+
+    Returns:
+        ``(angle_span_deg, max_gap_deg)``. Empty or single-angle inputs return ``(0.0, 360.0)``.
+    """
+    arr = np.asarray(angles, dtype=np.float64).ravel()
+    arr = arr[np.isfinite(arr)]
+    if len(arr) < 2:
+        return 0.0, 360.0
+
+    sorted_angles = np.sort(np.mod(arr, 360.0))
+    diffs = np.diff(sorted_angles)
+    max_diff = float(np.max(diffs)) if len(diffs) > 0 else 0.0
+    wrap_gap = float(360.0 - (sorted_angles[-1] - sorted_angles[0]))
+    max_gap = float(np.clip(max(max_diff, wrap_gap), 0.0, 360.0))
+    angle_span = float(np.clip(360.0 - max_gap, 0.0, 360.0))
+    return angle_span, max_gap
+
 
 @dataclasses.dataclass
 class MeshDiagnostics:
@@ -221,12 +250,13 @@ def clean_mesh_global(
     # 2. Don trung lap dinh / tam giac & canh phi da tap (neu bat)
     # Luu y: chi goi remove_degenerate/duplicated khi khong co UV seam de tranh Open3D bao canh bao & lam lech UV
     has_uvs = mesh.has_triangle_uvs() and len(mesh.triangle_uvs) == 3 * len(mesh.triangles)
-    if not has_uvs:
+    has_mats = mesh.has_triangle_material_ids() and len(mesh.triangle_material_ids) == len(mesh.triangles)
+    if not (has_uvs or has_mats):
         mesh.remove_degenerate_triangles()
         mesh.remove_duplicated_triangles()
         mesh.remove_duplicated_vertices()
-    if remove_non_manifold:
-        mesh.remove_non_manifold_edges()
+        if remove_non_manifold:
+            mesh.remove_non_manifold_edges()
     mesh.remove_unreferenced_vertices()
 
     if len(mesh.triangles) == 0:
@@ -989,6 +1019,9 @@ def repair_mesh_watertight_direct(
     if len(mesh.vertices) == 0 or len(mesh.triangles) == 0:
         return mesh
 
+    if pts_ref is None and colors_ref is None and mesh.has_vertex_colors() and len(mesh.vertex_colors) == len(mesh.vertices):
+        pts_ref = np.asarray(mesh.vertices, dtype=np.float64).copy()
+        colors_ref = np.asarray(mesh.vertex_colors, dtype=np.float64).copy()
     work = o3d.geometry.TriangleMesh(mesh)
     tc, nc, _ = work.cluster_connected_triangles()
     nc_arr = np.asarray(nc)
@@ -1649,4 +1682,163 @@ def interpolate_missing_surfaces_with_prior(
         "underside_capped": underside_capped,
         "triangles_added": triangles_added,
         "added_area_ratio": round(added_area / total_area, 4),
+    }
+
+
+def seal_micro_pinholes_preserve_through_holes(
+    mesh: o3d.geometry.TriangleMesh,
+    voxel_res: int = 160,
+    close_vox: int = 2,
+    max_pinhole_diam_frac: float = 0.045,
+    max_pinhole_vol_frac: float = 0.004,
+    smooth_sigma: float = 0.85,
+) -> tuple[o3d.geometry.TriangleMesh, dict[str, Any]]:
+    """Seal tiny closed-manifold pinholes piercing thin rims/spokes while strictly keeping large through-holes open.
+
+    Uses Open3D RaycastingScene exact 3D occupancy + bounded morphological closing:
+      - Only disconnected void components bridged by ``close_vox`` whose physical diameter is
+        ``<= max_pinhole_diam_frac * diag`` AND volume ``<= max_pinhole_vol_frac * solid_voxels``
+        are sealed.
+      - Large spoke/hub through-holes remain completely untouched.
+      - If zero micro-pinholes are detected (or if reconstruction would degrade watertightness),
+        returns the original mesh untouched.
+    """
+    from scipy.ndimage import binary_closing, distance_transform_edt, gaussian_filter, label as nd_label
+
+    out = o3d.geometry.TriangleMesh(mesh)
+    verts = np.asarray(out.vertices, dtype=np.float64)
+    tris = np.asarray(out.triangles, dtype=np.int32)
+    if len(verts) < 100 or len(tris) < 50:
+        return out, {"applied": False, "reason": "mesh_too_small", "pinholes_sealed": 0}
+    if not is_mesh_watertight(out):
+        return out, {"applied": False, "reason": "mesh_not_watertight", "pinholes_sealed": 0}
+
+    bmin = verts.min(axis=0)
+    bmax = verts.max(axis=0)
+    ext = bmax - bmin
+    diag = float(np.linalg.norm(ext))
+    max_ext = float(ext.max())
+    if diag <= 1.0e-6 or max_ext <= 1.0e-6:
+        return out, {"applied": False, "reason": "degenerate_bbox", "pinholes_sealed": 0}
+
+    try:
+        from skimage.measure import marching_cubes
+    except ImportError:
+        return out, {"applied": False, "reason": "skimage_unavailable", "pinholes_sealed": 0}
+
+    res = max(64, int(voxel_res))
+    pitch = max_ext / float(res)
+    pad = (int(close_vox) + 3) * pitch
+    origin = bmin - pad
+    dims = np.ceil((ext + 2.0 * pad) / pitch).astype(np.int32) + 1
+    if int(dims[0]) * int(dims[1]) * int(dims[2]) > 20_000_000:
+        scale_down = (20_000_000.0 / float(int(dims[0]) * int(dims[1]) * int(dims[2]))) ** (1.0 / 3.0)
+        pitch = pitch / max(scale_down, 0.25)
+        pad = (int(close_vox) + 3) * pitch
+        origin = bmin - pad
+        dims = np.ceil((ext + 2.0 * pad) / pitch).astype(np.int32) + 1
+
+    # Exact 3D occupancy via Open3D C++ BVH RaycastingScene
+    t_mesh = o3d.t.geometry.TriangleMesh.from_legacy(out)
+    scene = o3d.t.geometry.RaycastingScene()
+    scene.add_triangles(t_mesh)
+
+    xs = origin[0] + np.arange(dims[0], dtype=np.float32) * np.float32(pitch)
+    ys = origin[1] + np.arange(dims[1], dtype=np.float32) * np.float32(pitch)
+    zs = origin[2] + np.arange(dims[2], dtype=np.float32) * np.float32(pitch)
+    gx, gy, gz = np.meshgrid(xs, ys, zs, indexing="ij")
+    q_pts = np.stack([gx.ravel(), gy.ravel(), gz.ravel()], axis=1)
+    occ_flat = scene.compute_occupancy(o3d.core.Tensor(q_pts, dtype=o3d.core.Dtype.Float32)).numpy()
+    occ = (occ_flat > 0.5).reshape(tuple(dims))
+
+    solid_vox = int(np.sum(occ))
+    if solid_vox < 100:
+        return out, {"applied": False, "reason": "empty_occupancy", "pinholes_sealed": 0}
+
+    closed = binary_closing(occ, iterations=max(1, int(close_vox)))
+    diff = closed & (~occ)
+    if not np.any(diff):
+        return out, {"applied": False, "reason": "no_micro_pinholes_found", "pinholes_sealed": 0}
+
+    labeled, n_comp = nd_label(diff)
+    max_vox = max(8, int(round(float(max_pinhole_vol_frac) * solid_vox)))
+    max_diam_vox = max(2.0, (float(max_pinhole_diam_frac) * diag) / pitch)
+
+    pinhole_mask = np.zeros_like(occ, dtype=bool)
+    n_sealed = 0
+    n_skipped_large = 0
+    for cid in range(1, n_comp + 1):
+        cm = labeled == cid
+        cnt = int(np.sum(cm))
+        if cnt < 2:
+            continue
+        coords = np.argwhere(cm)
+        span = (coords.max(axis=0) - coords.min(axis=0) + 1).astype(np.float64)
+        diam_vox = float(np.linalg.norm(span))
+        if cnt <= max_vox and diam_vox <= max_diam_vox:
+            pinhole_mask |= cm
+            n_sealed += 1
+        else:
+            n_skipped_large += 1
+
+    if n_sealed == 0:
+        return out, {
+            "applied": False,
+            "reason": "no_qualifying_micro_pinholes",
+            "pinholes_sealed": 0,
+            "large_voids_preserved": n_skipped_large,
+        }
+
+    occ_sealed = occ | pinhole_mask
+    sdf = distance_transform_edt(~occ_sealed) - distance_transform_edt(occ_sealed)
+    if float(smooth_sigma) > 0.0:
+        sdf = gaussian_filter(sdf, sigma=float(smooth_sigma))
+
+    mc_v, mc_f, _, _ = marching_cubes(sdf, level=0.0, spacing=(pitch, pitch, pitch))
+    mc_v = mc_v + origin
+
+    rebuilt = o3d.geometry.TriangleMesh()
+    rebuilt.vertices = o3d.utility.Vector3dVector(mc_v.astype(np.float64))
+    rebuilt.triangles = o3d.utility.Vector3iVector(mc_f.astype(np.int32))
+    rebuilt.remove_degenerate_triangles()
+    rebuilt.remove_duplicated_triangles()
+    rebuilt.remove_duplicated_vertices()
+    rebuilt.remove_non_manifold_edges()
+
+    # Keep primary connected component
+    tc, nc, _ = rebuilt.cluster_connected_triangles()
+    if len(nc) > 1:
+        rebuilt.remove_triangles_by_mask(np.asarray(tc) != int(np.argmax(np.asarray(nc))))
+        rebuilt.remove_unreferenced_vertices()
+
+    if not is_mesh_watertight(rebuilt) or len(rebuilt.triangles) == 0:
+        return out, {
+            "applied": False,
+            "reason": "rollback_non_watertight_rebuild",
+            "pinholes_sealed": 0,
+        }
+
+    # Ensure positive outward orientation
+    rv = np.asarray(rebuilt.vertices, dtype=np.float64)
+    rf = np.asarray(rebuilt.triangles, dtype=np.int32)
+    signed_vol = float(np.sum(np.einsum("ij,ij->i", rv[rf[:, 0]], np.cross(rv[rf[:, 1]], rv[rf[:, 2]])))) / 6.0
+    if signed_vol < 0.0:
+        rebuilt.triangles = o3d.utility.Vector3iVector(rf[:, [0, 2, 1]])
+
+    # Transfer vertex colors if present
+    if out.has_vertex_colors() and len(out.vertex_colors) == len(verts) and cKDTree is not None:
+        tree = cKDTree(verts)
+        _, nn_idx = tree.query(rv, k=1)
+        rebuilt.vertex_colors = o3d.utility.Vector3dVector(np.asarray(out.vertex_colors, dtype=np.float64)[nn_idx])
+
+    rebuilt.compute_triangle_normals()
+    rebuilt.compute_vertex_normals()
+    return rebuilt, {
+        "applied": True,
+        "reason": "micro_pinholes_sealed_through_holes_preserved",
+        "pinholes_sealed": n_sealed,
+        "pinhole_voxels_filled": int(np.sum(pinhole_mask)),
+        "large_voids_preserved": n_skipped_large,
+        "tris_before": len(tris),
+        "tris_after": len(rebuilt.triangles),
     }

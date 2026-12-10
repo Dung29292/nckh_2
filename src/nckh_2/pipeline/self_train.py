@@ -1538,15 +1538,300 @@ def derive_surface_profiles(
             entry["mesh_export"]["preserve_holes"] = True
             entry["mesh_export"]["planar_base_cap"] = False
             entry["mesh_export"]["visual_hull_surface_fill"] = False
+            entry["mesh_export"]["pre_poisson_normal_consistency_deg"] = 60.0
+            entry["mesh_export"]["pre_poisson_density_mad_sigma"] = 3.2
+            entry["mesh_refine"] = {
+                "target_isolation": {"enable": True},
+                "missing_surface_interpolation": {"enable": True},
+                "pinhole_sealing": {
+                    "enable": True,
+                    "voxel_res": 160,
+                    "close_vox": 2,
+                    "max_pinhole_diam_frac": 0.045,
+                    "max_pinhole_vol_frac": 0.004,
+                    "smooth_sigma": 0.85,
+                },
+                "base_seam_smoothing": {"enable": False},
+                "flank_pitting_cleanup": {
+                    "enable": True,
+                    "roughness_sigma": 1.8,
+                    "iterations": 8,
+                    "max_disp_frac": 0.015,
+                    "protect_boundary": True,
+                },
+                "bilateral_symmetry_fairing": {"enable": False},
+                "print_ready": {
+                    "wheel_voxel_res": 160,
+                    "wheel_smooth_sigma": 0.90,
+                    "ground_z0": True,
+                    "remove_internal_shells": True,
+                    "export_stl": True,
+                },
+                "cleanup": {
+                    "suppress_blisters": True,
+                    "blister_sigma_threshold": 2.3,
+                    "blister_min_height_frac": 0.002,
+                    "blister_max_patch_frac": 0.02,
+                    "blister_elongation_max": 4.0,
+                    "blister_smooth_iters": 8,
+                    "blister_protect_boundary": True,
+                    "blister_max_disp_frac": 0.015,
+                },
+            }
         elif st == "glossy_curved":
             entry["mesh_export"]["planar_base_cap"] = True
             entry["mesh_export"]["symmetry_completion_enable"] = True
+            entry["mesh_export"]["pre_poisson_normal_consistency_deg"] = 62.0
+            entry["mesh_export"]["pre_poisson_density_mad_sigma"] = 3.2
+            entry["mesh_refine"] = {
+                "target_isolation": {"enable": True},
+                "missing_surface_interpolation": {"enable": True},
+                "pinhole_sealing": {"enable": False},
+                "base_lock": {
+                    "enable": True,
+                    "flat_pin_frac": 0.015,
+                    "normal_z_max": -0.75,
+                    "align_z0": True,
+                },
+                "base_seam_smoothing": {
+                    "enable": True,
+                    "band_z_lo_frac": 0.02,
+                    "band_z_hi_frac": 0.16,
+                    "flat_pin_frac": 0.015,
+                    "iterations": 8,
+                    "max_disp_frac": 0.012,
+                },
+                "flank_pitting_cleanup": {
+                    "enable": True,
+                    "roughness_sigma": 1.2,
+                    "iterations": 16,
+                    "max_disp_frac": 0.028,
+                    "flat_pin_frac": 0.015,
+                    "protect_boundary": True,
+                    "envelope_rings": 10,
+                    "envelope_pull": 0.65,
+                    "groove_protect_weight": 0.08,
+                    "min_groove_span_frac": 0.08,
+                },
+                "bilateral_symmetry_fairing": {
+                    "enable": True,
+                    "symmetry_axis": 1,
+                    "blend_strength": 0.58,
+                    "max_asym_blend_frac": 0.045,
+                    "max_disp_frac": 0.024,
+                    "min_symmetry_overlap": 0.78,
+                    "flat_pin_frac": 0.015,
+                    "post_taubin_iters": 5,
+                },
+                "anisotropic_groove_smoothing": {
+                    "enable": True,
+                    "iterations": 10,
+                    "tangential_weight": 0.65,
+                    "normal_damping": 0.92,
+                    "max_disp_frac": 0.012,
+                    "min_groove_span_frac": 0.08,
+                },
+                "detail_preservation_guard": {
+                    "enable": True,
+                    "high_conf_threshold": 0.60,
+                    "sharp_angle_deg": 25.0,
+                    "max_detail_loss": 0.38,
+                    "min_sharpness_retention": 0.58,
+                    "max_confident_p95_drift_frac": 0.025,
+                },
+                "print_ready": {
+                    "shell_voxel_res": 150,
+                    "shell_symmetry_blend": 0.65,
+                    "shell_smooth_sigma": 1.35,
+                    "ground_z0": True,
+                    "remove_internal_shells": True,
+                    "export_stl": True,
+                },
+                "cleanup": {
+                    "suppress_blisters": True,
+                    "blister_sigma_threshold": 2.2,
+                    "blister_min_height_frac": 0.0018,
+                    "blister_max_patch_frac": 0.02,
+                    "blister_elongation_max": 3.8,
+                    "blister_smooth_iters": 8,
+                    "blister_protect_boundary": True,
+                    "blister_max_disp_frac": 0.015,
+                },
+            }
+        elif st == "curved_cylinder":
+            entry["mesh_export"]["planar_base_cap"] = True
+            entry["mesh_export"]["pre_poisson_normal_consistency_deg"] = 62.0
+            entry["mesh_export"]["pre_poisson_density_mad_sigma"] = 3.2
+            entry["mesh_refine"] = {
+                "target_isolation": {"enable": True},
+                "missing_surface_interpolation": {"enable": True},
+                "pinhole_sealing": {
+                    "enable": True,
+                    "voxel_res": 192,
+                    "close_vox": 2,
+                    "max_pinhole_diam_frac": 0.065,
+                    "max_pinhole_vol_frac": 0.015,
+                    "smooth_sigma": 0.90,
+                },
+                "remesh": {
+                    "enable": True,
+                    "preserve_uvs": False,
+                    "target_edge_frac": 0.005,
+                    "iterations": 3,
+                    "feature_angle_deg": 28.0,
+                    "adaptive": True,
+                },
+                "base_lock": {
+                    "enable": True,
+                    "flat_pin_frac": 0.015,
+                    "normal_z_max": -0.75,
+                    "align_z0": True,
+                },
+                "flank_pitting_cleanup": {
+                    "enable": True,
+                    "roughness_sigma": 1.25,
+                    "iterations": 16,
+                    "max_disp_frac": 0.028,
+                    "flat_pin_frac": 0.015,
+                    "protect_boundary": True,
+                    "envelope_rings": 10,
+                    "envelope_pull": 0.65,
+                    "groove_protect_weight": 0.12,
+                    "min_groove_span_frac": 0.08,
+                },
+                "cylinder_axisymmetric_fairing": {
+                    "enable": True,
+                    "min_circularity_ratio": 0.70,
+                    "n_z_bins": 120,
+                    "body_radial_strength": 0.92,
+                    "nozzle_radial_strength": 0.78,
+                    "max_radial_disp_frac": 0.065,
+                    "flat_pin_frac": 0.015,
+                    "post_taubin_iters": 12,
+                },
+                "base_seam_smoothing": {
+                    "enable": True,
+                    "band_z_lo_frac": 0.02,
+                    "band_z_hi_frac": 0.18,
+                    "flat_pin_frac": 0.015,
+                    "iterations": 10,
+                    "max_disp_frac": 0.018,
+                },
+                "detail_preservation_guard": {
+                    "enable": True,
+                    "high_conf_threshold": 0.60,
+                    "sharp_angle_deg": 25.0,
+                    "max_detail_loss": 0.40,
+                    "min_sharpness_retention": 0.55,
+                    "max_confident_p95_drift_frac": 0.035,
+                },
+                "cleanup": {
+                    "suppress_blisters": True,
+                    "blister_sigma_threshold": 2.2,
+                    "blister_min_height_frac": 0.0018,
+                    "blister_max_patch_frac": 0.025,
+                    "blister_elongation_max": 4.0,
+                    "blister_smooth_iters": 8,
+                    "blister_protect_boundary": True,
+                    "blister_max_disp_frac": 0.018,
+                },
+            }
         elif st == "planar_box":
             entry["mesh_export"]["planar_base_cap"] = True
             entry["mesh_export"]["bic_region_void_fill"] = True
+            entry["mesh_export"]["pre_poisson_normal_consistency_deg"] = 65.0
+            entry["mesh_refine"] = {
+                "target_isolation": {"enable": True},
+                "missing_surface_interpolation": {"enable": True},
+                "pinhole_sealing": {"enable": False},
+                "base_lock": {
+                    "enable": True,
+                    "flat_pin_frac": 0.012,
+                    "normal_z_max": -0.75,
+                    "align_z0": True,
+                },
+                "planar_restoration": {
+                    "enable": True,
+                    "base_strength": 0.65,
+                    "max_planar_dev_frac": 0.032,
+                    "max_disp_frac": 0.022,
+                    "min_side_support_ratio": 0.32,
+                    "normal_align_cos": 0.82,
+                    "flat_pin_frac": 0.012,
+                    "post_taubin_iters": 4,
+                },
+                "detail_preservation_guard": {
+                    "enable": True,
+                    "high_conf_threshold": 0.60,
+                    "sharp_angle_deg": 25.0,
+                    "max_detail_loss": 0.35,
+                    "min_sharpness_retention": 0.62,
+                    "max_confident_p95_drift_frac": 0.020,
+                },
+                "base_seam_smoothing": {
+                    "enable": True,
+                    "band_z_lo_frac": 0.015,
+                    "band_z_hi_frac": 0.10,
+                    "flat_pin_frac": 0.012,
+                    "iterations": 5,
+                    "max_disp_frac": 0.008,
+                },
+                "print_ready": {
+                    "box_flatten_strength": 0.70,
+                    "box_max_disp_frac": 0.015,
+                    "ground_z0": True,
+                    "remove_internal_shells": True,
+                    "export_stl": True,
+                },
+                "cleanup": {
+                    "suppress_blisters": True,
+                    "blister_sigma_threshold": 2.5,
+                    "blister_min_height_frac": 0.002,
+                    "blister_protect_boundary": True,
+                },
+            }
         profiles[st] = entry
 
     return profiles
+
+
+def record_caution_lesson(
+    pool_dir: Path,
+    lesson: dict[str, Any],
+    max_lessons: int = 50,
+) -> list[dict[str, Any]]:
+    """Persist a bounded negative/caution experience entry into experience_pool/caution_lessons.json."""
+    pool_dir = Path(pool_dir)
+    pool_dir.mkdir(parents=True, exist_ok=True)
+    caution_path = pool_dir / "caution_lessons.json"
+    existing = load_caution_lessons(pool_dir)
+    entry = dict(lesson)
+    entry.setdefault("recorded_at", datetime.datetime.now().isoformat(timespec="seconds"))
+    key = (
+        str(entry.get("surface_type", "all")),
+        str(entry.get("tag", "detail_loss_guard")),
+        str(entry.get("sample_name", "")),
+    )
+    filtered = [
+        e for e in existing
+        if (str(e.get("surface_type", "all")), str(e.get("tag", "")), str(e.get("sample_name", ""))) != key
+    ]
+    filtered.append(entry)
+    bounded = filtered[-max(1, int(max_lessons)):]
+    caution_path.write_text(json.dumps(bounded, indent=2, ensure_ascii=False), encoding="utf-8")
+    return bounded
+
+
+def load_caution_lessons(pool_dir: Path) -> list[dict[str, Any]]:
+    """Load persisted negative/caution experience entries from experience_pool/caution_lessons.json."""
+    caution_path = Path(pool_dir) / "caution_lessons.json"
+    if not caution_path.exists():
+        return []
+    try:
+        data = json.loads(caution_path.read_text(encoding="utf-8"))
+        return [d for d in data if isinstance(d, dict)] if isinstance(data, list) else []
+    except Exception:
+        return []
 
 
 def _write_learned_profiles_yaml(
@@ -1557,8 +1842,9 @@ def _write_learned_profiles_yaml(
     adapted_model_rel: str,
     clip_metrics: list[ClipEvalMetrics] | None = None,
     pool_surface_counts: dict[str, int] | None = None,
+    caution_lessons: list[dict[str, Any]] | None = None,
 ) -> None:
-    """Persist best learned depth/meshing & surface-type parameters into configs/learned_profiles.yaml."""
+    """Persist best learned depth/meshing, surface-type parameters & caution lessons into configs/learned_profiles.yaml."""
     payload: dict[str, Any] = {
         "metadata": {
             "generated_at": datetime.datetime.now().isoformat(timespec="seconds"),
@@ -1573,6 +1859,8 @@ def _write_learned_profiles_yaml(
     surf_profiles = derive_surface_profiles(best_params, clip_metrics)
     if surf_profiles:
         payload["surface_profiles"] = surf_profiles
+    if caution_lessons:
+        payload["caution_lessons"] = list(caution_lessons)
     out_path.parent.mkdir(parents=True, exist_ok=True)
     out_path.write_text(yaml.safe_dump(payload, sort_keys=False, allow_unicode=True), encoding="utf-8")
 
@@ -2148,18 +2436,25 @@ def run_self_training(
             )
             break
 
-    # Persist cumulative pool manifest and ensure learned_profiles.yaml exists
+    # Persist cumulative pool manifest and ensure learned_profiles.yaml always includes surface_profiles
     pool.save_manifest()
-    if not learned_profiles_path.exists():
-        _write_learned_profiles_yaml(
-            out_path=learned_profiles_path,
-            best_params=best_params,
-            best_round=best_round,
-            best_score=best_score,
-            adapted_model_rel=str(DEFAULT_ADAPTED_MODEL_REL).replace("\\", "/"),
-            clip_metrics=baseline_metrics,
-            pool_surface_counts=pool.surface_type_counts(),
-        )
+    best_clip_metrics = baseline_metrics
+    for rs in round_summaries:
+        if rs.round_idx == best_round:
+            best_clip_metrics = [
+                ClipEvalMetrics(**{k: v for k, v in cm.items() if k in ClipEvalMetrics.__dataclass_fields__})
+                for cm in rs.clip_metrics
+            ]
+            break
+    _write_learned_profiles_yaml(
+        out_path=learned_profiles_path,
+        best_params=best_params,
+        best_round=best_round,
+        best_score=best_score,
+        adapted_model_rel=str(DEFAULT_ADAPTED_MODEL_REL).replace("\\", "/"),
+        clip_metrics=best_clip_metrics,
+        pool_surface_counts=pool.surface_type_counts(),
+    )
 
     total_elapsed = time.perf_counter() - t_global
     report_json_path = o_dir / "training_summary_report.json"

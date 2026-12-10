@@ -84,14 +84,16 @@ class AsyncVideoWriter:
 
     def __init__(self, filepath: str, fourcc: int, fps: float, size: tuple[int, int]):
         self.writer = cv2.VideoWriter(filepath, fourcc, fps, size)
+        self.is_open = bool(self.writer.isOpened())
         self.queue: queue.Queue[np.ndarray] = queue.Queue(maxsize=1500)
-        self.stopped = False
+        self.stopped = not self.is_open
         self.written_frames = 0
         self.thread = threading.Thread(target=self._worker, daemon=True)
-        self.thread.start()
+        if self.is_open:
+            self.thread.start()
 
     def write(self, frame: np.ndarray) -> None:
-        if not self.stopped:
+        if self.is_open and not self.stopped:
             try:
                 self.queue.put_nowait(frame)
             except queue.Full:
@@ -101,17 +103,21 @@ class AsyncVideoWriter:
         while not self.stopped or not self.queue.empty():
             try:
                 frame = self.queue.get(timeout=0.05)
-                self.writer.write(frame)
-                self.written_frames += 1
+                if self.writer.isOpened():
+                    self.writer.write(frame)
+                    self.written_frames += 1
                 self.queue.task_done()
             except queue.Empty:
                 continue
 
     def release(self) -> int:
         self.stopped = True
+        still_alive = False
         if self.thread.is_alive():
             self.thread.join(timeout=8.0)
-        self.writer.release()
+            still_alive = self.thread.is_alive()
+        if not still_alive:
+            self.writer.release()
         return self.written_frames
 
 
@@ -184,17 +190,26 @@ def finalize_recorded_video(
         print(f"Dong bo lai video theo FPS thuc te ({actual_fps:.2f} FPS) de khong bi tua nhanh...")
         rcap = cv2.VideoCapture(str(temp_video_path))
         rwriter = cv2.VideoWriter(str(video_path), cv2.VideoWriter_fourcc(*"mp4v"), actual_fps, size)
-        while True:
-            rok, rframe = rcap.read()
-            if not rok:
-                break
-            rwriter.write(rframe)
+        reencoded = 0
+        if rcap.isOpened() and rwriter.isOpened():
+            while True:
+                rok, rframe = rcap.read()
+                if not rok:
+                    break
+                rwriter.write(rframe)
+                reencoded += 1
         rcap.release()
         rwriter.release()
-        try:
-            temp_video_path.unlink()
-        except Exception:
-            pass
+        if reencoded > 0:
+            try:
+                temp_video_path.unlink()
+            except OSError:
+                pass
+        else:
+            print("  [Warning] Re-encode failed (0 frames); preserving original temp recording.")
+            if video_path.exists():
+                video_path.unlink()
+            temp_video_path.rename(video_path)
     elif temp_video_path.exists():
         if video_path.exists():
             video_path.unlink()

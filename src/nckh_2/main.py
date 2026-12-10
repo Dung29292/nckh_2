@@ -123,6 +123,8 @@ def _apply_refine_cli_overrides(cfg: dict[str, Any], args: argparse.Namespace) -
         mr.setdefault("smoothing", {})["max_drift_frac"] = args.max_drift_frac
     if args.save_intermediates:
         mr.setdefault("audit", {})["save_intermediates"] = True
+    if getattr(args, "print_ready", False):
+        mr.setdefault("print_ready", {})["enable"] = True
 
 
 def main() -> None:
@@ -172,6 +174,7 @@ def main() -> None:
     ap.add_argument("--max-drift-frac", type=float, default=None, help="gioi han do troi P95 / bbox_diag")
     ap.add_argument("--audit-only", action="store_true", help="chi chan doan lech truc & 6 mat, khong sua mesh")
     ap.add_argument("--save-intermediates", action="store_true", help="luu them file .obj trung gian tung pha")
+    ap.add_argument("--print-ready", action="store_true", help="bat che do tai tao chuan in 3D + xuat .stl")
     ap.add_argument("--fail-fast", action="store_true", help="dung ngay khi gap loi trong --batch-dir")
     args = ap.parse_args()
 
@@ -230,6 +233,8 @@ def main() -> None:
             r_cfg=cfg.get("mesh_refine", {}),
             reference_path=args.reference,
             audit_only=args.audit_only,
+            target_prompt=args.prompt,
+            sample_name=args.input.stem,
         )
         print(f"\n[Refine] Hoan tat trong {rep.elapsed_sec:.2f}s -> {out_target}")
         return
@@ -269,7 +274,8 @@ def main() -> None:
         cfg["masking"]["prompt"] = meta.prompt
     else:
         prefix = name.split("_")[0].lower()
-        if prefix and prefix not in ("sample", "video") and cfg["masking"]["prompt"] == "box":
+        cur_prompt = str(cfg["masking"].get("prompt") or "").strip().lower()
+        if prefix and prefix not in ("sample", "video") and cur_prompt in ("object", "box", ""):
             cfg["masking"]["prompt"] = prefix
 
     mode = _resolve_mode(name, cfg, args.mode, need_mode)

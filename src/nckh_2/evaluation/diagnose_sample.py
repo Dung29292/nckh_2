@@ -7,7 +7,6 @@ Usage:
 from __future__ import annotations
 
 import argparse
-import dataclasses
 import json
 from pathlib import Path
 import struct
@@ -147,12 +146,10 @@ def _diagnose_poses(sdir: Path, out_dir: Path, cfg: dict[str, Any]) -> dict[str,
                 e1 = np.cross(up, ref_v)
                 e1 /= max(float(np.linalg.norm(e1)), 1.0e-12)
                 e2 = np.cross(up, e1)
-                thetas = np.sort(np.mod(np.degrees(np.arctan2(rel @ e2, rel @ e1)), 360.0))
-                gaps = np.empty(len(thetas), dtype=np.float64)
-                gaps[:-1] = np.diff(thetas)
-                gaps[-1] = (thetas[0] + 360.0) - thetas[-1]
-                max_gap = float(np.max(gaps))
-                theta_cov = max(0.0, 360.0 - max_gap)
+                from nckh_2.backends.geometry import compute_circular_angle_span_deg
+
+                ang_deg = np.degrees(np.arctan2(rel @ e2, rel @ e1))
+                theta_cov, max_gap = compute_circular_angle_span_deg(ang_deg)
                 radii = np.linalg.norm(rel, axis=1)
                 r_var = float(np.std(radii) / max(float(np.mean(radii)), 1.0e-12))
                 diag_dict = {
@@ -284,7 +281,8 @@ def _diagnose_mesh(sample_name: str, out_dir: Path) -> dict[str, Any]:
     n_e = int(len(np.unique(edges, axis=0)))
     chi = n_v - n_e + n_f
 
-    wt = bool(mesh.is_watertight())
+    from nckh_2.backends.geometry import is_mesh_watertight
+    wt = bool(is_mesh_watertight(mesh))
     nm_e = int(len(mesh.get_non_manifold_edges(allow_boundary_edges=True)))
     tri_clusters, _, _ = mesh.cluster_connected_triangles()
     n_comps = int(len(np.unique(np.asarray(tri_clusters)))) if len(tri_clusters) else 0

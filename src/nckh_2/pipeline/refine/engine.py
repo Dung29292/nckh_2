@@ -37,13 +37,21 @@ from nckh_2.backends.geometry import (
     peel_boundary_slivers,
     prune_excess_mesh_extrapolation,
     repair_mesh_watertight_direct,
+    seal_micro_pinholes_preserve_through_holes,
 )
 from nckh_2.backends.remesh import isotropic_remesh
 from nckh_2.backends.smoothing import (
+    apply_controlled_bilateral_symmetry_fairing,
     bilateral_normal_smooth,
     drift_monitored_smooth,
+    fair_axisymmetric_cylinder_and_nozzle,
+    fair_high_curvature_pitting_and_silhouette,
     interpolate_point_confidence_to_mesh,
+    lock_and_ground_flat_base,
     pymeshlab_two_step_smooth,
+    restore_planar_faces_confidence_aware,
+    smooth_base_transition_seam,
+    smooth_structural_grooves_anisotropic,
     suppress_mesh_spikes,
     suppress_surface_blisters,
     transfer_observed_detail_residuals,
@@ -52,6 +60,8 @@ from nckh_2.evaluation.mesh_audit import (
     MeshAuditReport,
     audit_mesh,
     compute_mesh_comparison_metrics,
+    compute_regional_confidence_map,
+    evaluate_detail_preservation_guard,
     load_reference_points,
     print_audit_summary,
     save_audit_comparison_figure,
@@ -156,7 +166,26 @@ def refine_mesh_with_report(
 ) -> tuple[o3d.geometry.TriangleMesh, RefineReport]:
     """Loi tinh chinh 5 pha dung chung, bao toan he toa do goc & thuoc tinh."""
     t0 = time.perf_counter()
-    cfg = r_cfg or {}
+    cfg = dict(r_cfg or {})
+    learned_memory_info: dict[str, Any] = {"loaded": False}
+    if bool(cfg.get("use_learned_profiles", False)):
+        try:
+            from nckh_2.core.config import apply_learned_surface_profile
+            wrapped = {"mesh_refine": cfg}
+            iso_prompt = str(
+                target_prompt
+                or (cfg.get("target_isolation", {}) if isinstance(cfg.get("target_isolation"), dict) else {}).get("prompt", "")
+                or ""
+            ).strip()
+            wrapped_merged, learned_memory_info = apply_learned_surface_profile(
+                wrapped,
+                prompt=iso_prompt,
+                sample_name=sample_name,
+                learned_path=cfg.get("learned_profiles_path"),
+            )
+            cfg = wrapped_merged.get("mesh_refine", cfg)
+        except Exception as err:
+            learned_memory_info = {"loaded": False, "error": str(err)}
 
     out = o3d.geometry.TriangleMesh(mesh)
     diag_before = compute_mesh_diagnostics(out)
@@ -186,6 +215,8 @@ def refine_mesh_with_report(
 
     audit_reports: list[MeshAuditReport] = []
     stage_notes: dict[str, Any] = {}
+    if learned_memory_info.get("loaded"):
+        stage_notes["learned_remediation_memory"] = learned_memory_info
 
     # --- PHA 5a: Chan doan ban dau & Kiem tra lech truc (PCA/OBB + 6 mat) ---
     if enable_audit or audit_only:
@@ -367,6 +398,25 @@ def refine_mesh_with_report(
             )
             v_colors, tri_uvs, mat_ids = _snapshot_attributes(out)
 
+    # --- PHA 5c-3: Micro-Pinhole Sealing (preserves large spoke/hub through-holes) ---
+    pinhole_cfg = cfg.get("pinhole_sealing", {}) if isinstance(cfg.get("pinhole_sealing"), dict) else {}
+    if bool(pinhole_cfg.get("enable", False)):
+        out, pin_stats = seal_micro_pinholes_preserve_through_holes(
+            out,
+            voxel_res=int(pinhole_cfg.get("voxel_res", 160)),
+            close_vox=int(pinhole_cfg.get("close_vox", 2)),
+            max_pinhole_diam_frac=float(pinhole_cfg.get("max_pinhole_diam_frac", 0.045)),
+            max_pinhole_vol_frac=float(pinhole_cfg.get("max_pinhole_vol_frac", 0.004)),
+            smooth_sigma=float(pinhole_cfg.get("smooth_sigma", 0.85)),
+        )
+        stage_notes["pinhole_sealing"] = pin_stats
+        if pin_stats.get("applied", False):
+            print(
+                f"  Micro-pinhole sealing: sealed {pin_stats.get('pinholes_sealed')} tiny pinholes "
+                f"(preserved {pin_stats.get('large_voids_preserved')} large voids)"
+            )
+            v_colors, tri_uvs, mat_ids = _snapshot_attributes(out)
+
     if save_inter and audit_dir is not None:
         export_obj(out, audit_dir / "stage3_cleaned.obj", mtl_headers=mtl_headers)
 
@@ -423,6 +473,240 @@ def refine_mesh_with_report(
             print(
                 f"  Blister/pit suppression: lam phang {n_blister_patches:,} cum loi nho "
                 f"({n_blister_verts:,} dinh, bao toan canh/ranh chi tiet)"
+            )
+
+    # Optional strict flat-base lock (Z = 0) & upper-body / base region separation
+    base_lock_cfg = cfg.get("base_lock", {}) if isinstance(cfg.get("base_lock"), dict) else {}
+    locked_base_mask: np.ndarray | None = None
+    locked_base_coords: np.ndarray | None = None
+    if bool(base_lock_cfg.get("enable", False)):
+        out, locked_base_mask, locked_base_coords, base_lock_stats = lock_and_ground_flat_base(
+            out,
+            flat_pin_frac=float(base_lock_cfg.get("flat_pin_frac", 0.015)),
+            normal_z_max=float(base_lock_cfg.get("normal_z_max", -0.75)),
+            align_z0=bool(base_lock_cfg.get("align_z0", True)),
+        )
+        stage_notes["base_lock"] = base_lock_stats
+        if base_lock_stats.get("applied", False):
+            print(
+                f"  Flat-base lock: locked {base_lock_stats.get('base_vertices'):,} verts "
+                f"(align_z0={base_lock_stats.get('aligned_to_z0')}, z_shift={base_lock_stats.get('z_shift'):.5f})"
+            )
+            if not np.any(locked_base_mask):
+                locked_base_mask = None
+                locked_base_coords = None
+        else:
+            locked_base_mask = None
+            locked_base_coords = None
+
+    pre_upper_fair_mesh = o3d.geometry.TriangleMesh(out)
+    pre_upper_wt = bool(is_mesh_watertight(out))
+
+    # Build regional per-vertex confidence/coverage map before confidence-aware fairing
+    reg_v_conf, reg_conf_report = compute_regional_confidence_map(
+        out,
+        ref_points=ref_points,
+        ref_confidence=ref_confidence,
+    )
+    stage_notes["regional_confidence"] = reg_conf_report
+
+    flank_cfg = cfg.get("flank_pitting_cleanup", {}) if isinstance(cfg.get("flank_pitting_cleanup"), dict) else {}
+    if bool(flank_cfg.get("enable", False)):
+        out, flank_stats = fair_high_curvature_pitting_and_silhouette(
+            out,
+            roughness_sigma=float(flank_cfg.get("roughness_sigma", 1.6)),
+            iterations=int(flank_cfg.get("iterations", 10)),
+            max_disp_frac=float(flank_cfg.get("max_disp_frac", 0.018)),
+            flat_pin_frac=float(flank_cfg.get("flat_pin_frac", 0.015)),
+            protect_boundary=bool(flank_cfg.get("protect_boundary", True)),
+            feature_map=features_pre_remesh if not remesh_applied else None,
+            envelope_rings=int(flank_cfg.get("envelope_rings", 8)),
+            envelope_pull=float(flank_cfg.get("envelope_pull", 0.55)),
+            groove_protect_weight=float(flank_cfg.get("groove_protect_weight", 0.10)),
+            min_groove_span_frac=float(flank_cfg.get("min_groove_span_frac", 0.08)),
+            lock_flat_base_mask=locked_base_mask,
+        )
+        stage_notes["flank_pitting_cleanup"] = flank_stats
+        if flank_stats.get("applied", False):
+            print(
+                f"  Flank/tail pitting cleanup: {flank_stats.get('vertices_faired'):,} verts "
+                f"(grooves_prot={flank_stats.get('structural_groove_vertices_protected', 0):,}, "
+                f"rough {flank_stats.get('active_roughness_before'):.4f}->{flank_stats.get('active_roughness_after'):.4f}, "
+                f"P95_disp={flank_stats.get('p95_disp_frac_diag')*100:.2f}% diag)"
+            )
+
+    sym_cfg = cfg.get("bilateral_symmetry_fairing", {}) if isinstance(cfg.get("bilateral_symmetry_fairing"), dict) else {}
+    if bool(sym_cfg.get("enable", False)):
+        sym_ax = int(sym_cfg.get("symmetry_axis", 1))
+        out, sym_stats = apply_controlled_bilateral_symmetry_fairing(
+            out,
+            symmetry_axis=sym_ax,
+            blend_strength=float(sym_cfg.get("blend_strength", 0.50)),
+            max_asym_blend_frac=float(sym_cfg.get("max_asym_blend_frac", 0.04)),
+            max_disp_frac=float(sym_cfg.get("max_disp_frac", 0.018)),
+            min_symmetry_overlap=float(sym_cfg.get("min_symmetry_overlap", 0.78)),
+            flat_pin_frac=float(sym_cfg.get("flat_pin_frac", 0.015)),
+            post_taubin_iters=int(sym_cfg.get("post_taubin_iters", 3)),
+            lock_flat_base_mask=locked_base_mask,
+        )
+        stage_notes["bilateral_symmetry_fairing"] = sym_stats
+        if sym_stats.get("applied", False):
+            print(
+                f"  Bilateral symmetry fairing (axis={sym_ax}, overlap={sym_stats.get('symmetry_overlap'):.1%}): "
+                f"{sym_stats.get('vertices_adjusted'):,} verts (P95_disp={sym_stats.get('p95_disp_frac_diag')*100:.2f}% diag)"
+            )
+
+    groove_cfg = (
+        cfg.get("anisotropic_groove_smoothing", {})
+        if isinstance(cfg.get("anisotropic_groove_smoothing"), dict)
+        else {}
+    )
+    if bool(groove_cfg.get("enable", False)):
+        out, groove_stats = smooth_structural_grooves_anisotropic(
+            out,
+            feature_map=features_pre_remesh if not remesh_applied else None,
+            iterations=int(groove_cfg.get("iterations", 8)),
+            tangential_weight=float(groove_cfg.get("tangential_weight", 0.65)),
+            normal_damping=float(groove_cfg.get("normal_damping", 0.92)),
+            max_disp_frac=float(groove_cfg.get("max_disp_frac", 0.012)),
+            min_groove_span_frac=float(groove_cfg.get("min_groove_span_frac", 0.08)),
+            lock_flat_base_mask=locked_base_mask,
+        )
+        stage_notes["anisotropic_groove_smoothing"] = groove_stats
+        if groove_stats.get("applied", False):
+            print(
+                f"  Anisotropic groove smoothing: {groove_stats.get('groove_vertices'):,} groove verts "
+                f"({groove_stats.get('groove_edges'):,} edges, P95_disp={groove_stats.get('p95_disp_frac_diag')*100:.2f}% diag)"
+            )
+
+    cyl_cfg = (
+        cfg.get("cylinder_axisymmetric_fairing", {})
+        if isinstance(cfg.get("cylinder_axisymmetric_fairing"), dict)
+        else {}
+    )
+    if bool(cyl_cfg.get("enable", False)):
+        out, cyl_stats = fair_axisymmetric_cylinder_and_nozzle(
+            out,
+            min_circularity_ratio=float(cyl_cfg.get("min_circularity_ratio", 0.70)),
+            n_z_bins=int(cyl_cfg.get("n_z_bins", 120)),
+            body_radial_strength=float(cyl_cfg.get("body_radial_strength", 0.85)),
+            nozzle_radial_strength=float(cyl_cfg.get("nozzle_radial_strength", 0.68)),
+            max_radial_disp_frac=float(cyl_cfg.get("max_radial_disp_frac", 0.065)),
+            flat_pin_frac=float(cyl_cfg.get("flat_pin_frac", 0.015)),
+            post_taubin_iters=int(cyl_cfg.get("post_taubin_iters", 8)),
+            lock_flat_base_mask=locked_base_mask,
+            vertex_confidence=reg_v_conf if len(reg_v_conf) == len(out.vertices) else None,
+        )
+        stage_notes["cylinder_axisymmetric_fairing"] = cyl_stats
+        if cyl_stats.get("applied", False):
+            print(
+                f"  Axisymmetric cylinder/nozzle fairing (circ={cyl_stats.get('circularity_ratio'):.1%}, "
+                f"R={cyl_stats.get('body_radius'):.4f}): {cyl_stats.get('vertices_adjusted'):,} verts "
+                f"(radial RMSE {cyl_stats.get('body_radial_rmse_before'):.5f}->{cyl_stats.get('body_radial_rmse_after'):.5f}, "
+                f"anomalous={cyl_stats.get('anomalous_patch_vertices'):,})"
+            )
+
+    planar_cfg = cfg.get("planar_restoration", {}) if isinstance(cfg.get("planar_restoration"), dict) else {}
+    if bool(planar_cfg.get("enable", False)):
+        out, pl_stats = restore_planar_faces_confidence_aware(
+            out,
+            vertex_confidence=reg_v_conf if len(reg_v_conf) == len(out.vertices) else None,
+            feature_map=features_pre_remesh if not remesh_applied else None,
+            base_strength=float(planar_cfg.get("base_strength", 0.65)),
+            max_planar_dev_frac=float(planar_cfg.get("max_planar_dev_frac", 0.032)),
+            max_disp_frac=float(planar_cfg.get("max_disp_frac", 0.022)),
+            min_side_support_ratio=float(planar_cfg.get("min_side_support_ratio", 0.32)),
+            normal_align_cos=float(planar_cfg.get("normal_align_cos", 0.82)),
+            flat_pin_frac=float(planar_cfg.get("flat_pin_frac", 0.015)),
+            post_taubin_iters=int(planar_cfg.get("post_taubin_iters", 4)),
+            lock_flat_base_mask=locked_base_mask,
+        )
+        stage_notes["planar_restoration"] = pl_stats
+        if pl_stats.get("applied", False):
+            print(
+                f"  Confidence-aware planar restoration: {len(pl_stats.get('planes_restored', []))} planes, "
+                f"{pl_stats.get('vertices_adjusted'):,} verts (P95_disp={pl_stats.get('p95_disp_frac_diag')*100:.2f}% diag)"
+            )
+
+    # Detail-preservation guard on high-confidence regions (attenuate or roll back if real detail is lost)
+    guard_cfg = (
+        cfg.get("detail_preservation_guard", {})
+        if isinstance(cfg.get("detail_preservation_guard"), dict)
+        else {}
+    )
+    if bool(guard_cfg.get("enable", False)) and len(out.vertices) == len(pre_upper_fair_mesh.vertices):
+        guard_res = evaluate_detail_preservation_guard(
+            pre_upper_fair_mesh,
+            out,
+            vertex_confidence=reg_v_conf if len(reg_v_conf) == len(pre_upper_fair_mesh.vertices) else None,
+            high_conf_threshold=float(guard_cfg.get("high_conf_threshold", 0.60)),
+            sharp_angle_deg=float(guard_cfg.get("sharp_angle_deg", 25.0)),
+            max_detail_loss=float(guard_cfg.get("max_detail_loss", 0.38)),
+            min_sharpness_retention=float(guard_cfg.get("min_sharpness_retention", 0.58)),
+            max_confident_p95_drift_frac=float(guard_cfg.get("max_confident_p95_drift_frac", 0.025)),
+        )
+        if guard_res.get("evaluated", False) and not guard_res.get("passed", True):
+            v_pre = np.asarray(pre_upper_fair_mesh.vertices, dtype=np.float64)
+            v_aft = np.asarray(out.vertices, dtype=np.float64)
+            blend_w = np.where(reg_v_conf >= float(guard_cfg.get("high_conf_threshold", 0.60)), 0.50, 0.85)[:, None]
+            v_att = v_pre + blend_w * (v_aft - v_pre)
+            if locked_base_mask is not None and locked_base_coords is not None:
+                v_att[locked_base_mask] = locked_base_coords
+            att_mesh = o3d.geometry.TriangleMesh(out)
+            att_mesh.vertices = o3d.utility.Vector3dVector(v_att)
+            att_mesh.compute_triangle_normals()
+            att_mesh.compute_vertex_normals()
+            guard_retry = evaluate_detail_preservation_guard(
+                pre_upper_fair_mesh,
+                att_mesh,
+                vertex_confidence=reg_v_conf,
+                high_conf_threshold=float(guard_cfg.get("high_conf_threshold", 0.60)),
+                sharp_angle_deg=float(guard_cfg.get("sharp_angle_deg", 25.0)),
+                max_detail_loss=float(guard_cfg.get("max_detail_loss", 0.38)),
+                min_sharpness_retention=float(guard_cfg.get("min_sharpness_retention", 0.58)),
+                max_confident_p95_drift_frac=float(guard_cfg.get("max_confident_p95_drift_frac", 0.025)),
+            )
+            if guard_retry.get("passed", False):
+                out = att_mesh
+                guard_retry["action"] = "attenuated_confident_regions_50pct"
+                stage_notes["detail_preservation_guard"] = guard_retry
+                print(
+                    f"  [Detail Guard] Attenuated high-confidence fairing (sharpness_ret="
+                    f"{guard_retry['sharpness_retention']:.2f}, detail_loss={guard_retry['detail_loss_score']:.3f})"
+                )
+            else:
+                out = pre_upper_fair_mesh
+                guard_res["action"] = "rolled_back_upper_body_fairing"
+                stage_notes["detail_preservation_guard"] = guard_res
+                print(
+                    f"  [Detail Guard] Rolled back upper-body fairing to protect detail ({guard_res.get('reasons')})"
+                )
+        else:
+            guard_res["action"] = "accepted"
+            stage_notes["detail_preservation_guard"] = guard_res
+
+    # Safety gate rollback if upper-body fairing broke watertightness or created non-manifold edges
+    if pre_upper_wt and (not is_mesh_watertight(out) or len(out.get_non_manifold_edges(allow_boundary_edges=True)) > 0):
+        print("  [Safety Rollback] Upper-body fairing violated topology gate; rolling back.")
+        out = pre_upper_fair_mesh
+        stage_notes["upper_body_fairing_rollback"] = True
+
+    seam_cfg = cfg.get("base_seam_smoothing", {}) if isinstance(cfg.get("base_seam_smoothing"), dict) else {}
+    if bool(seam_cfg.get("enable", False)):
+        out, seam_stats = smooth_base_transition_seam(
+            out,
+            band_z_lo_frac=float(seam_cfg.get("band_z_lo_frac", 0.02)),
+            band_z_hi_frac=float(seam_cfg.get("band_z_hi_frac", 0.16)),
+            flat_pin_frac=float(seam_cfg.get("flat_pin_frac", 0.015)),
+            max_normal_z=float(seam_cfg.get("max_normal_z", 0.72)),
+            iterations=int(seam_cfg.get("iterations", 8)),
+            max_disp_frac=float(seam_cfg.get("max_disp_frac", 0.012)),
+        )
+        stage_notes["base_seam_smoothing"] = seam_stats
+        if seam_stats.get("applied", False):
+            print(
+                f"  Base-transition seam smoothing: {seam_stats.get('vertices_smoothed'):,} verts "
+                f"(P95_disp={seam_stats.get('p95_disp_frac_diag')*100:.2f}% diag)"
             )
 
     smooth_mode = str(_opt(cfg, "smoothing", "mode", "bilateral_normal", ("smooth_mode",))).strip().lower()
@@ -492,6 +776,19 @@ def refine_mesh_with_report(
                 mu=float(_opt(cfg, "smoothing", "taubin_mu", -0.37)),
             )
 
+    # Restore strictly locked flat-base vertices (Z = 0) after global smoothing so the base has zero drift
+    if (
+        locked_base_mask is not None
+        and locked_base_coords is not None
+        and len(out.vertices) == len(locked_base_mask)
+        and int(np.sum(locked_base_mask)) == len(locked_base_coords)
+    ):
+        v_restore = np.asarray(out.vertices, dtype=np.float64).copy()
+        v_restore[locked_base_mask] = locked_base_coords
+        out.vertices = o3d.utility.Vector3dVector(v_restore)
+        out.compute_triangle_normals()
+        out.compute_vertex_normals()
+
     if cfg.get("detail_residual_transfer", False) and ref_points is not None and ref_confidence is not None:
         obs_pts = ref_points[ref_confidence >= 0.85]
         if len(obs_pts) >= 50:
@@ -504,6 +801,56 @@ def refine_mesh_with_report(
 
     if bool(cfg.get("align_upright", False)) and len(out.vertices) > 0:
         out = ground_mesh_z0(out)
+
+    # --- PHA 5d-2: Optional Print-Ready Parametric / Symmetric CAD Reconstruction & 3D-Print Gate ---
+    pr_cfg = cfg.get("print_ready", {}) if isinstance(cfg.get("print_ready"), dict) else {}
+    if bool(pr_cfg.get("enable", False)) and len(out.triangles) > 0:
+        from nckh_2.backends.print_ready import (
+            flatten_box_planes_print_ready,
+            prepare_mesh_for_3d_print,
+            reconstruct_print_ready_symmetric_shell,
+            reconstruct_print_ready_wheel,
+        )
+        from nckh_2.pipeline.completion.prior_parser import lookup_offline_reference_prior
+
+        pr_spec = lookup_offline_reference_prior(prompt=eff_prompt, sample_name=sample_name)
+        pr_cat = str(pr_cfg.get("category_override") or pr_spec.category)
+        if pr_cat == "wheel_spoked":
+            out, pr_recon_stats = reconstruct_print_ready_wheel(
+                out,
+                voxel_res=int(pr_cfg.get("wheel_voxel_res", 160)),
+                spoke_count_hint=pr_cfg.get("wheel_spoke_count_hint"),
+                smooth_sigma=float(pr_cfg.get("wheel_smooth_sigma", 0.9)),
+            )
+        elif pr_cat == "symmetric_object":
+            out, pr_recon_stats = reconstruct_print_ready_symmetric_shell(
+                out,
+                voxel_res=int(pr_cfg.get("shell_voxel_res", 150)),
+                symmetry_blend=float(pr_cfg.get("shell_symmetry_blend", 0.65)),
+                smooth_sigma=float(pr_cfg.get("shell_smooth_sigma", 1.35)),
+            )
+        elif pr_cat == "box_container":
+            out, pr_recon_stats = flatten_box_planes_print_ready(
+                out,
+                flatten_strength=float(pr_cfg.get("box_flatten_strength", 0.70)),
+                max_disp_frac=float(pr_cfg.get("box_max_disp_frac", 0.015)),
+            )
+        else:
+            pr_recon_stats = {"applied": False, "mode": "passthrough", "category": pr_cat}
+
+        stl_path = (audit_dir.parent / f"{sample_name or 'mesh'}.stl") if (audit_dir is not None and bool(pr_cfg.get("export_stl", True))) else None
+        out, pr_gate_stats = prepare_mesh_for_3d_print(
+            out,
+            stl_output_path=stl_path,
+            ground_z0=bool(pr_cfg.get("ground_z0", True)),
+            remove_internal_shells=bool(pr_cfg.get("remove_internal_shells", True)),
+        )
+        stage_notes["print_ready"] = {"reconstruction": pr_recon_stats, "readiness_gate": pr_gate_stats}
+        print(
+            f"  Print-Ready [{pr_recon_stats.get('mode', pr_cat)}]: "
+            f"watertight={pr_gate_stats.get('watertight')} | NM={pr_gate_stats.get('non_manifold_edges')} | "
+            f"z_min={pr_gate_stats.get('z_min')} | p05_wall={pr_gate_stats.get('wall_thickness', {}).get('p05_wall_thickness')}"
+        )
 
     if not is_mesh_watertight(out) and len(out.triangles) > 0:
         if diag_before.is_watertight:

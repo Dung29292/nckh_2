@@ -42,7 +42,7 @@ def run_step(step_idx: int, name: str, cfg: dict[str, Any]) -> None:
         print(f"\n[Loi] Khong the chay Buoc {step_idx} ({STEP_TITLES.get(step_idx)}) do thieu thu vien:")
         print(f"  -> {exc}")
         print(f"  Goi y: Hay kiem tra moi truong hoac cai dat thu vien phu hop cho rieng buoc nay.\n")
-        return None
+        raise
     raise ValueError(f"Khong ton tai buoc {step_idx}")
 
 

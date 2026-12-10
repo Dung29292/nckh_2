@@ -58,11 +58,31 @@ def run(sample_name: str, cfg: dict[str, Any]) -> None:
     except Exception:
         pass
 
+    # Auto-reload persisted remediation memory from configs/learned_profiles.yaml
+    r_cfg_eff = dict(r_cfg)
+    if bool(r_cfg_eff.get("use_learned_profiles", True)):
+        try:
+            from nckh_2.core.config import apply_learned_surface_profile
+            merged_cfg, learned_info = apply_learned_surface_profile(
+                cfg,
+                prompt=eff_prompt,
+                sample_name=sample_name,
+            )
+            r_cfg_eff = dict(merged_cfg.get("mesh_refine", r_cfg_eff))
+            if learned_info.get("loaded"):
+                print(
+                    f"  [Learned Memory] Applied learned_profiles.yaml "
+                    f"(surface_type={learned_info.get('surface_type')}, "
+                    f"sections={learned_info.get('applied_sections')})"
+                )
+        except Exception:
+            pass
+
     print(f"[Buoc 5] Tinh chinh, remesh & kiem dinh 6 mat: {raw_obj.name}...")
     report = refine_obj_file(
         raw_obj,
         refined_obj,
-        r_cfg=r_cfg,
+        r_cfg=r_cfg_eff,
         ref_points=ref_points,
         ref_confidence=ref_confidence,
         audit_dir=audit_dir,

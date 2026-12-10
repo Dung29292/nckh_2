@@ -254,7 +254,7 @@ def _process_data_colmap_sfm(sdir: Path, nf_dir: Path, cfg: dict[str, Any]) -> P
             "--SiftMatching.max_ratio", max_ratio,
             "--TwoViewGeometry.min_num_inliers", min_inliers,
         ])
-    elif match_method == "sequential" or has_vocab:
+    elif match_method == "sequential":
         seq_cmd = [
             "colmap", "sequential_matcher",
             "--database_path", str(db),
@@ -469,17 +469,19 @@ def _filter_fused_ply_by_masks(
         vis_cnt = np.zeros(n_before, dtype=np.int32)
 
         for v in sampled:
-            if not v.mask_path.exists():
+            if v.mask_path is None or not v.mask_path.exists():
                 continue
             m = cv2.imread(str(v.mask_path), cv2.IMREAD_GRAYSCALE)
             if m is None:
                 continue
+            hm, wm = m.shape[:2]
+            sx = float(wm) / max(float(v.width), 1.0)
+            sy = float(hm) / max(float(v.height), 1.0)
             x_cam = (pts @ v.R.T) + v.t[None, :]
             z = x_cam[:, 2]
             ok = z > 1.0e-4
-            u = (v.K[0, 0] * x_cam[:, 0] / np.maximum(z, 1.0e-6)) + v.K[0, 2]
-            vv = (v.K[1, 1] * x_cam[:, 1] / np.maximum(z, 1.0e-6)) + v.K[1, 2]
-            hm, wm = m.shape[:2]
+            u = ((v.K[0, 0] * x_cam[:, 0] / np.maximum(z, 1.0e-6)) + v.K[0, 2]) * sx
+            vv = ((v.K[1, 1] * x_cam[:, 1] / np.maximum(z, 1.0e-6)) + v.K[1, 2]) * sy
             in_img = ok & (u >= 0.0) & (u < wm - 1.0) & (vv >= 0.0) & (vv < hm - 1.0)
             if not np.any(in_img):
                 continue
@@ -511,6 +513,74 @@ def _filter_fused_ply_by_masks(
         return n_cur, n_cur
 
 
+def _prepare_undistorted_masks(
+    sdir: Path,
+    best_sparse: Path,
+    dense: Path,
+) -> tuple[Path | None, int]:
+    """Lens-undistort Step 2 masks from raw camera model to COLMAP dense undistorted images."""
+    import struct
+    from nckh_2.backends.colmap_io import (
+        read_cameras_bin_full,
+        read_images_bin,
+        undistort_mask_to_camera,
+    )
+
+    masks = sdir / "masks"
+    if not any(masks.glob("frame_*.png")):
+        return None, 0
+
+    mask_dir = dense / "masks"
+    mask_dir.mkdir(exist_ok=True)
+
+    raw_cams: dict[int, dict[str, Any]] = {}
+    raw_img_cam: dict[str, int] = {}
+    undist_cams: dict[int, dict[str, Any]] = {}
+    undist_img_cam: dict[str, int] = {}
+    try:
+        if (best_sparse / "cameras.bin").exists() and (best_sparse / "images.bin").exists():
+            raw_cams = read_cameras_bin_full(best_sparse / "cameras.bin")
+            raw_img_cam = {Path(n).name: int(cid) for n, cid, _, _ in read_images_bin(best_sparse / "images.bin")}
+        if (dense / "sparse" / "cameras.bin").exists() and (dense / "sparse" / "images.bin").exists():
+            undist_cams = read_cameras_bin_full(dense / "sparse" / "cameras.bin")
+            undist_img_cam = {
+                Path(n).name: int(cid) for n, cid, _, _ in read_images_bin(dense / "sparse" / "images.bin")
+            }
+    except (OSError, struct.error, KeyError, ValueError) as err:
+        print(f"  [COLMAP MVS] Warning: failed to load camera distortion for masks ({err}); using resize fallback")
+
+    n_undist_masks = 0
+    for img_p in (dense / "images").glob("frame_*.jpg"):
+        m_src = masks / f"{img_p.stem}.png"
+        if not m_src.exists():
+            continue
+        img_u = cv2.imread(str(img_p))
+        m_im = cv2.imread(str(m_src), cv2.IMREAD_GRAYSCALE)
+        if img_u is not None and m_im is not None:
+            hu, wu = img_u.shape[:2]
+            r_cid = raw_img_cam.get(img_p.name)
+            u_cid = undist_img_cam.get(img_p.name)
+            if r_cid is not None and r_cid in raw_cams:
+                m_im = undistort_mask_to_camera(
+                    m_im,
+                    raw_cam=raw_cams[r_cid],
+                    undist_cam=undist_cams.get(u_cid) if u_cid is not None else None,
+                    target_size=(wu, hu),
+                )
+                n_undist_masks += 1
+            elif m_im.shape[:2] != (hu, wu):
+                m_im = cv2.resize(m_im, (wu, hu), interpolation=cv2.INTER_NEAREST)
+            cv2.imwrite(str(mask_dir / f"{img_p.name}.png"), m_im)
+            cv2.imwrite(str(mask_dir / f"{img_p.stem}.png"), m_im)
+        else:
+            shutil.copy(m_src, mask_dir / f"{img_p.name}.png")
+            shutil.copy(m_src, mask_dir / f"{img_p.stem}.png")
+    if n_undist_masks > 0:
+        models = sorted({c["model_name"] for c in raw_cams.values()})
+        print(f"  [COLMAP MVS] Undistorted {n_undist_masks} masks using lens model(s): {', '.join(models)}")
+    return mask_dir, n_undist_masks
+
+
 def _dense_mvs(
     sdir: Path,
     nf_dir: Path,
@@ -520,6 +590,7 @@ def _dense_mvs(
 ) -> Path:
     rc = cfg["reconstruction"]
     dense = nf_dir / "dense"
+    best_sparse = nf_dir / "colmap" / "sparse" / "0"
     if dense.exists():
         shutil.rmtree(dense)
 
@@ -527,7 +598,7 @@ def _dense_mvs(
     _run([
         "colmap", "image_undistorter",
         "--image_path", str(mvs_images),
-        "--input_path", str(nf_dir / "colmap" / "sparse" / "0"),
+        "--input_path", str(best_sparse),
         "--output_path", str(dense),
         "--output_type", "COLMAP",
         "--max_image_size", str(rc.get("mvs_max_image_size", 1080)),
@@ -540,6 +611,7 @@ def _dense_mvs(
     num_iters = int(rc.get("mvs_num_iterations", 3))
     num_samples = int(rc.get("mvs_num_samples", 11))
     max_img_sz = int(rc.get("mvs_max_image_size", 1080))
+    n_expected_imgs = max(1, len(list((dense / "images").glob("frame_*.jpg"))))
     try:
         _run([
             "colmap", "patch_match_stereo",
@@ -554,13 +626,18 @@ def _dense_mvs(
             "--PatchMatchStereo.filter_min_ncc", str(min_ncc),
         ])
     except subprocess.CalledProcessError as err:
-        depth_maps = list((dense / "stereo" / "depth_maps").glob("*.bin"))
-        if len(depth_maps) > 0:
-            print(f"  [COLMAP MVS] Generated {len(depth_maps)} depth maps (continuing past exit {err.returncode})")
+        n_photo = len(list((dense / "stereo" / "depth_maps").glob("*.photometric.bin")))
+        n_geom = len(list((dense / "stereo" / "depth_maps").glob("*.geometric.bin")))
+        min_ok = max(2, int(0.50 * n_expected_imgs))
+        if max(n_photo, n_geom) >= min_ok:
+            print(
+                f"  [COLMAP MVS] Partial depth maps (photo={n_photo}, geom={n_geom}/{n_expected_imgs}); "
+                f"continuing past exit {err.returncode}"
+            )
         else:
             raise
 
-    min_pixels = int(rc.get("mvs_min_num_pixels", 3))
+    min_pixels = int(rc.get("mvs_min_num_pixels", 2))
     adaptive_min_px = bool(rc.get("mvs_adaptive_min_pixels", True))
     sparse_refuse_pts = int(rc.get("mvs_sparse_refuse_points", 15000))
     if adaptive_min_px and pose_diag is not None and min_pixels > 2:
@@ -571,29 +648,11 @@ def _dense_mvs(
             )
             min_pixels = 2
 
-    max_reproj = float(rc.get("mvs_max_reproj_error", 2.0))
-    use_geom_input = geom and any((dense / "stereo" / "depth_maps").glob("*.geometric.bin"))
+    max_reproj = float(rc.get("mvs_max_reproj_error", 2.5))
+    n_geom_maps = len(list((dense / "stereo" / "depth_maps").glob("*.geometric.bin")))
+    use_geom_input = geom and (n_geom_maps >= max(2, int(0.50 * n_expected_imgs)))
 
-    mask_dir: Path | None = None
-    masks = sdir / "masks"
-    if any(masks.glob("frame_*.png")):
-        mask_dir = dense / "masks"
-        mask_dir.mkdir(exist_ok=True)
-        for img_p in (dense / "images").glob("frame_*.jpg"):
-            m_src = masks / f"{img_p.stem}.png"
-            if not m_src.exists():
-                continue
-            img_u = cv2.imread(str(img_p))
-            m_im = cv2.imread(str(m_src), cv2.IMREAD_GRAYSCALE)
-            if img_u is not None and m_im is not None:
-                hu, wu = img_u.shape[:2]
-                if m_im.shape[:2] != (hu, wu):
-                    m_im = cv2.resize(m_im, (wu, hu), interpolation=cv2.INTER_NEAREST)
-                cv2.imwrite(str(mask_dir / f"{img_p.name}.png"), m_im)
-                cv2.imwrite(str(mask_dir / f"{img_p.stem}.png"), m_im)
-            else:
-                shutil.copy(m_src, mask_dir / f"{img_p.name}.png")
-                shutil.copy(m_src, mask_dir / f"{img_p.stem}.png")
+    mask_dir, _ = _prepare_undistorted_masks(sdir, best_sparse, dense)
 
     def _run_fusion(m_px: int) -> int:
         cmd = [
@@ -668,7 +727,7 @@ def run(sample_name: str, cfg: dict[str, Any]) -> None:
     nf_dir = _process_data(sdir, cfg)
     pose_diag = _check_poses(sample_name, nf_dir, sdir, cfg)
 
-    if cfg["reconstruction"].get("method", "splatfacto") == "colmap_mvs":
+    if cfg["reconstruction"].get("method", "colmap_mvs") == "colmap_mvs":
         print("[Step 3] Dense reconstruction via COLMAP MVS...")
         out_ply = _dense_mvs(sdir, nf_dir, sample_name, cfg, pose_diag=pose_diag)
     else:

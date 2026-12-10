@@ -207,6 +207,7 @@ class OfflineDepthEstimator:
         self,
         frame_bgr: np.ndarray,
         out_size: tuple[int, int] | None = None,
+        normalize: bool = True,
     ) -> np.ndarray:
         """Estimate normalized relative depth ``[0, 1]`` for a BGR uint8 frame.
 
@@ -256,7 +257,7 @@ class OfflineDepthEstimator:
             ).squeeze(0).squeeze(0)
             depth_raw = pred.detach().cpu().numpy()
 
-        return normalize_depth_map(depth_raw)
+        return normalize_depth_map(depth_raw) if normalize else depth_raw.astype(np.float32, copy=False)
 
     def unload(self) -> None:
         """Unload model weights and release GPU VRAM cleanly."""
@@ -438,10 +439,12 @@ class AsyncDepthWorker:
         """Stop the background worker and release GPU memory cleanly."""
         self._stop_flag = True
         self._event.set()
+        still_alive = False
         if self._thread is not None and self._thread.is_alive():
             self._thread.join(timeout=2.0)
+            still_alive = self._thread.is_alive()
         self._thread = None
-        if self._owns_estimator and self._estimator is not None:
+        if not still_alive and self._owns_estimator and self._estimator is not None:
             self._estimator.unload()
 
 

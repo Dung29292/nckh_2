@@ -40,14 +40,19 @@ class TestImports(unittest.TestCase):
         self.assertIn(get_device(), ("cuda", "cpu"))
 
     def test_pipeline_imports(self):
+        from nckh_2 import main as cli_main
         from nckh_2.pipeline import (
             runner,
             blur_filter,
+            masking,
             reconstruct,
             mesh_export,
             mesh_refine,
+            self_train,
+            surface_router,
             completion,
         )
+        self.assertTrue(callable(cli_main.main))
         self.assertEqual(set(runner.STEPS.keys()), {1, 2, 3, 4, 5})
 
     def test_evaluation_imports(self):
