@@ -803,11 +803,13 @@ def evaluate_detail_preservation_guard(
     max_detail_loss: float = 0.38,
     min_sharpness_retention: float = 0.58,
     max_confident_p95_drift_frac: float = 0.025,
+    exclude_artifact_mask: np.ndarray | None = None,
+    structural_mask: np.ndarray | None = None,
 ) -> dict[str, Any]:
-    """Evaluate detail preservation on high-confidence regions before vs. after fairing.
+    """Evaluate detail preservation strictly on clean high-confidence & structural regions before vs. after fairing.
 
-    Prevents overly aggressive smoothing/deformation from wiping out valid real edges
-    and planar/stepped features in well-supported regions.
+    Vertices tagged as ``misaligned_seam_artifacts`` (``exclude_artifact_mask``) are excluded
+    so flattening verified MVS double-shell artifacts never triggers a false rollback.
     """
     vb = np.asarray(before_mesh.vertices, dtype=np.float64)
     tb = np.asarray(before_mesh.triangles, dtype=np.int32)
@@ -823,6 +825,10 @@ def evaluate_detail_preservation_guard(
         v_conf = np.ones(len(vb), dtype=np.float64)
 
     high_conf_v = v_conf >= float(high_conf_threshold)
+    if structural_mask is not None and len(structural_mask) == len(vb):
+        high_conf_v = high_conf_v | np.asarray(structural_mask, dtype=bool)
+    if exclude_artifact_mask is not None and len(exclude_artifact_mask) == len(vb):
+        high_conf_v = high_conf_v & (~np.asarray(exclude_artifact_mask, dtype=bool))
     if int(np.sum(high_conf_v)) < 20:
         high_conf_v = np.ones(len(vb), dtype=bool)
 
@@ -1023,9 +1029,9 @@ def diagnose_sample_upstream_inputs(
         except Exception:
             pass
 
-    # 4. Regional confidence map on mesh + ref_points
+    # 4. Regional confidence map & misaligned-seam vs. structural-detail classification
     if mesh is not None and len(mesh.vertices) > 0:
-        _, reg_rep = compute_regional_confidence_map(mesh, ref_points=ref_points, ref_confidence=ref_confidence)
+        v_conf_map, reg_rep = compute_regional_confidence_map(mesh, ref_points=ref_points, ref_confidence=ref_confidence)
         diag["regional_confidence"] = reg_rep
         if reg_rep.get("low_coverage_sides"):
             diag["issues_detected"].append(
@@ -1035,5 +1041,84 @@ def diagnose_sample_upstream_inputs(
             diag["issues_detected"].append(
                 f"high_noise_sides({','.join(reg_rep['high_noise_sides'])})"
             )
+        try:
+            from nckh_2.backends.smoothing import classify_seam_artifacts_vs_structural_details
+
+            _, _, _, cls_rep = classify_seam_artifacts_vs_structural_details(
+                mesh,
+                vertex_confidence=v_conf_map,
+            )
+            diag["seam_artifact_classification"] = cls_rep
+            if float(cls_rep.get("misaligned_seam_artifacts_pct", 0.0)) >= 5.0:
+                diag["issues_detected"].append(
+                    f"misaligned_seam_artifacts({cls_rep.get('misaligned_seam_artifacts_pct'):.1f}%)"
+                )
+        except Exception:
+            pass
 
     return diag
+
+
+def diagnose_pointcloud_to_mesh_artifacts(
+    pc: o3d.geometry.PointCloud,
+    raw_mesh: o3d.geometry.TriangleMesh,
+    refined_mesh: o3d.geometry.TriangleMesh | None = None,
+) -> dict[str, Any]:
+    """Compare input point cloud density/normals against reconstructed mesh to isolate spike/void causes."""
+    pts = np.asarray(pc.points, dtype=np.float64)
+    if len(pts) < 30 or len(raw_mesh.vertices) == 0:
+        return {"evaluated": False, "reason": "insufficient_points_or_mesh"}
+
+    tree = cKDTree(pts)
+    k_nn = min(16, len(pts))
+    d_nn, idx = tree.query(pts, k=k_nn, workers=-1)
+    mean_nn = np.mean(d_nn[:, 1:], axis=1) if k_nn > 1 else d_nn.ravel()
+    med_nn = max(float(np.median(mean_nn)), 1.0e-9)
+    sparse_pct = 100.0 * float(np.mean(mean_nn > 2.5 * med_nn))
+
+    if not pc.has_normals() or len(pc.normals) != len(pts):
+        pc_tmp = o3d.geometry.PointCloud(pc)
+        pc_tmp.estimate_normals(o3d.geometry.KDTreeSearchParamKNN(knn=min(20, len(pts))))
+        pnorm = np.asarray(pc_tmp.normals, dtype=np.float64)
+    else:
+        pnorm = np.asarray(pc.normals, dtype=np.float64)
+    pnorm = np.divide(pnorm, np.maximum(np.linalg.norm(pnorm, axis=1, keepdims=True), 1.0e-12))
+
+    if k_nn > 1:
+        n_avg = np.mean(pnorm[idx[:, 1:]], axis=1)
+        n_avg = np.divide(n_avg, np.maximum(np.linalg.norm(n_avg, axis=1, keepdims=True), 1.0e-12))
+        n_ang = np.degrees(np.arccos(np.clip(np.sum(pnorm * n_avg, axis=1), -1.0, 1.0)))
+        bad_norm_pct = 100.0 * float(np.mean(n_ang > 45.0))
+        norm_p95_deg = float(np.percentile(n_ang, 95))
+    else:
+        bad_norm_pct = 0.0
+        norm_p95_deg = 0.0
+
+    vr = np.asarray(raw_mesh.vertices, dtype=np.float64)
+    tr = np.asarray(raw_mesh.triangles, dtype=np.int32)
+    diag = max(float(np.linalg.norm(vr.max(axis=0) - vr.min(axis=0))), 1.0e-6)
+    dr, _ = tree.query(vr, k=1, workers=-1)
+    ar_r, _, _ = compute_triangle_quality(vr, tr)
+    raw_spike_pct = 100.0 * float(np.mean(ar_r > 6.0)) if len(ar_r) > 0 else 0.0
+
+    rep: dict[str, Any] = {
+        "evaluated": True,
+        "pc_num_points": int(len(pts)),
+        "pc_median_spacing": round(med_nn, 5),
+        "pc_sparse_void_border_pct": round(sparse_pct, 2),
+        "pc_bad_normal_gt45deg_pct": round(bad_norm_pct, 2),
+        "pc_normal_div_p95_deg": round(norm_p95_deg, 2),
+        "raw_mesh_far_from_pc_gt2pct_diag_pct": round(100.0 * float(np.mean(dr > 0.02 * diag)), 2),
+        "raw_mesh_p95_dist_to_pc": round(float(np.percentile(dr, 95)), 5),
+        "raw_mesh_spike_tris_ar_gt6_pct": round(raw_spike_pct, 2),
+    }
+    if refined_mesh is not None and len(refined_mesh.vertices) > 0:
+        vf = np.asarray(refined_mesh.vertices, dtype=np.float64)
+        tf = np.asarray(refined_mesh.triangles, dtype=np.int32)
+        df, _ = tree.query(vf, k=1, workers=-1)
+        ar_f, _, _ = compute_triangle_quality(vf, tf)
+        rep["refined_mesh_p95_dist_to_pc"] = round(float(np.percentile(df, 95)), 5)
+        rep["refined_mesh_spike_tris_ar_gt6_pct"] = round(
+            100.0 * float(np.mean(ar_f > 6.0)) if len(ar_f) > 0 else 0.0, 2
+        )
+    return rep

@@ -42,10 +42,14 @@ from nckh_2.backends.geometry import (
 from nckh_2.backends.remesh import isotropic_remesh
 from nckh_2.backends.smoothing import (
     apply_controlled_bilateral_symmetry_fairing,
+    apply_planar_box_symmetry_support,
     bilateral_normal_smooth,
+    classify_seam_artifacts_vs_structural_details,
     drift_monitored_smooth,
     fair_axisymmetric_cylinder_and_nozzle,
     fair_high_curvature_pitting_and_silhouette,
+    pre_smooth_trim_lumps_and_pits,
+    reconstruct_symmetric_clean_half,
     interpolate_point_confidence_to_mesh,
     lock_and_ground_flat_base,
     pymeshlab_two_step_smooth,
@@ -53,6 +57,7 @@ from nckh_2.backends.smoothing import (
     smooth_base_transition_seam,
     smooth_structural_grooves_anisotropic,
     suppress_mesh_spikes,
+    suppress_misaligned_seam_artifacts,
     suppress_surface_blisters,
     transfer_observed_detail_residuals,
 )
@@ -408,6 +413,7 @@ def refine_mesh_with_report(
             max_pinhole_diam_frac=float(pinhole_cfg.get("max_pinhole_diam_frac", 0.045)),
             max_pinhole_vol_frac=float(pinhole_cfg.get("max_pinhole_vol_frac", 0.004)),
             smooth_sigma=float(pinhole_cfg.get("smooth_sigma", 0.85)),
+            fill_internal_cavities=bool(pinhole_cfg.get("fill_internal_cavities", False)),
         )
         stage_notes["pinhole_sealing"] = pin_stats
         if pin_stats.get("applied", False):
@@ -510,6 +516,84 @@ def refine_mesh_with_report(
     )
     stage_notes["regional_confidence"] = reg_conf_report
 
+    # Selective suppression of misaligned MVS/depth seam scars while strictly preserving structural details
+    seam_art_cfg = (
+        cfg.get("seam_artifact_suppression", {})
+        if isinstance(cfg.get("seam_artifact_suppression"), dict)
+        else {}
+    )
+    planar_cfg = cfg.get("planar_restoration", {}) if isinstance(cfg.get("planar_restoration"), dict) else {}
+    use_planar_cls = bool(seam_art_cfg.get("use_principal_planes", planar_cfg.get("enable", False)))
+    seam_artifact_mask: np.ndarray | None = None
+    seam_structural_mask: np.ndarray | None = None
+    if bool(seam_art_cfg.get("enable", False)):
+        cls_labels, _, _, _ = classify_seam_artifacts_vs_structural_details(
+            out,
+            vertex_confidence=reg_v_conf if len(reg_v_conf) == len(out.vertices) else None,
+            feature_map=features_pre_remesh if not remesh_applied else None,
+            low_conf_threshold=float(seam_art_cfg.get("low_conf_threshold", 0.58)),
+            structural_conf_threshold=float(seam_art_cfg.get("structural_conf_threshold", 0.62)),
+            envelope_rings=int(seam_art_cfg.get("envelope_rings", 10)),
+            min_groove_span_frac=float(seam_art_cfg.get("min_groove_span_frac", 0.08)),
+            lock_flat_base_mask=locked_base_mask,
+            use_principal_planes=use_planar_cls,
+            axis_align_cos=float(seam_art_cfg.get("axis_align_cos", 0.85)),
+            planar_off_frac=float(seam_art_cfg.get("planar_off_frac", 0.015)),
+        )
+        seam_artifact_mask = cls_labels == 2
+        seam_structural_mask = cls_labels == 1
+        out, seam_art_stats = suppress_misaligned_seam_artifacts(
+            out,
+            vertex_confidence=reg_v_conf if len(reg_v_conf) == len(out.vertices) else None,
+            feature_map=features_pre_remesh if not remesh_applied else None,
+            low_conf_threshold=float(seam_art_cfg.get("low_conf_threshold", 0.58)),
+            structural_conf_threshold=float(seam_art_cfg.get("structural_conf_threshold", 0.62)),
+            envelope_rings=int(seam_art_cfg.get("envelope_rings", 10)),
+            envelope_pull=float(seam_art_cfg.get("envelope_pull", 0.72)),
+            taubin_iters=int(seam_art_cfg.get("taubin_iters", 14)),
+            max_disp_frac=float(seam_art_cfg.get("max_disp_frac", 0.028)),
+            min_groove_span_frac=float(seam_art_cfg.get("min_groove_span_frac", 0.08)),
+            lock_flat_base_mask=locked_base_mask,
+            use_principal_planes=use_planar_cls,
+            axis_align_cos=float(seam_art_cfg.get("axis_align_cos", 0.85)),
+            planar_off_frac=float(seam_art_cfg.get("planar_off_frac", 0.015)),
+        )
+        stage_notes["seam_artifact_suppression"] = seam_art_stats
+        if seam_art_stats.get("applied", False):
+            cls_r = seam_art_stats.get("classification", {})
+            print(
+                f"  Seam artifact suppression: {seam_art_stats.get('artifact_vertices_processed'):,} artifact verts "
+                f"({cls_r.get('misaligned_seam_artifacts_pct', 0.0):.1f}% art vs "
+                f"{cls_r.get('structural_details_pct', 0.0):.1f}% struct, "
+                f"rough {seam_art_stats.get('artifact_roughness_before'):.4f}->{seam_art_stats.get('artifact_roughness_after'):.4f}, "
+                f"struct_max_disp={seam_art_stats.get('structural_max_disp_frac_diag')*100:.3f}% diag)"
+            )
+
+    pre_trim_cfg = (
+        cfg.get("pre_smooth_lump_pit_trim", {})
+        if isinstance(cfg.get("pre_smooth_lump_pit_trim"), dict)
+        else {}
+    )
+    if bool(pre_trim_cfg.get("enable", False)):
+        out, pt_stats = pre_smooth_trim_lumps_and_pits(
+            out,
+            structural_mask=seam_structural_mask if seam_structural_mask is not None and len(seam_structural_mask) == len(out.vertices) else None,
+            lock_flat_base_mask=locked_base_mask,
+            envelope_rings=int(pre_trim_cfg.get("envelope_rings", 12)),
+            mad_sigma=float(pre_trim_cfg.get("mad_sigma", 1.8)),
+            min_dev_frac=float(pre_trim_cfg.get("min_dev_frac", 0.003)),
+            pull_strength=float(pre_trim_cfg.get("pull_strength", 0.85)),
+            max_disp_frac=float(pre_trim_cfg.get("max_disp_frac", 0.025)),
+            silhouette_trim_enable=bool(pre_trim_cfg.get("silhouette_trim_enable", True)),
+        )
+        stage_notes["pre_smooth_lump_pit_trim"] = pt_stats
+        if pt_stats.get("applied", False):
+            print(
+                f"  Pre-smooth lump/pit trim: {pt_stats.get('vertices_trimmed'):,} verts "
+                f"(lumps={pt_stats.get('lumps_trimmed'):,}, pits={pt_stats.get('pits_filled'):,}, "
+                f"sil_nubs={pt_stats.get('silhouette_nubs_shaved'):,})"
+            )
+
     flank_cfg = cfg.get("flank_pitting_cleanup", {}) if isinstance(cfg.get("flank_pitting_cleanup"), dict) else {}
     if bool(flank_cfg.get("enable", False)):
         out, flank_stats = fair_high_curvature_pitting_and_silhouette(
@@ -596,6 +680,7 @@ def refine_mesh_with_report(
             post_taubin_iters=int(cyl_cfg.get("post_taubin_iters", 8)),
             lock_flat_base_mask=locked_base_mask,
             vertex_confidence=reg_v_conf if len(reg_v_conf) == len(out.vertices) else None,
+            nozzle_collar_radial_clamp=bool(cyl_cfg.get("nozzle_collar_radial_clamp", True)),
         )
         stage_notes["cylinder_axisymmetric_fairing"] = cyl_stats
         if cyl_stats.get("applied", False):
@@ -606,7 +691,6 @@ def refine_mesh_with_report(
                 f"anomalous={cyl_stats.get('anomalous_patch_vertices'):,})"
             )
 
-    planar_cfg = cfg.get("planar_restoration", {}) if isinstance(cfg.get("planar_restoration"), dict) else {}
     if bool(planar_cfg.get("enable", False)):
         out, pl_stats = restore_planar_faces_confidence_aware(
             out,
@@ -615,26 +699,72 @@ def refine_mesh_with_report(
             base_strength=float(planar_cfg.get("base_strength", 0.65)),
             max_planar_dev_frac=float(planar_cfg.get("max_planar_dev_frac", 0.032)),
             max_disp_frac=float(planar_cfg.get("max_disp_frac", 0.022)),
-            min_side_support_ratio=float(planar_cfg.get("min_side_support_ratio", 0.32)),
-            normal_align_cos=float(planar_cfg.get("normal_align_cos", 0.82)),
+            min_side_support_ratio=float(planar_cfg.get("min_side_support_ratio", 0.18)),
+            normal_align_cos=float(planar_cfg.get("normal_align_cos", 0.78)),
             flat_pin_frac=float(planar_cfg.get("flat_pin_frac", 0.015)),
-            post_taubin_iters=int(planar_cfg.get("post_taubin_iters", 4)),
+            post_taubin_iters=int(planar_cfg.get("post_taubin_iters", 8)),
             lock_flat_base_mask=locked_base_mask,
+            artifact_mask=seam_artifact_mask if seam_artifact_mask is not None and len(seam_artifact_mask) == len(out.vertices) else None,
+            structural_mask=seam_structural_mask if seam_structural_mask is not None and len(seam_structural_mask) == len(out.vertices) else None,
+            artifact_max_dev_frac=float(planar_cfg.get("artifact_max_dev_frac", 0.16)),
+            artifact_max_disp_frac=float(planar_cfg.get("artifact_max_disp_frac", 0.12)),
+            artifact_strength=float(planar_cfg.get("artifact_strength", 0.90)),
         )
         stage_notes["planar_restoration"] = pl_stats
         if pl_stats.get("applied", False):
             print(
                 f"  Confidence-aware planar restoration: {len(pl_stats.get('planes_restored', []))} planes, "
-                f"{pl_stats.get('vertices_adjusted'):,} verts (P95_disp={pl_stats.get('p95_disp_frac_diag')*100:.2f}% diag)"
+                f"{pl_stats.get('vertices_adjusted'):,} verts (artifact_flat={pl_stats.get('artifact_vertices_flattened', 0):,}, "
+                f"P95_disp={pl_stats.get('p95_disp_frac_diag')*100:.2f}% diag)"
             )
+        if bool(planar_cfg.get("clean_half_mirror_enable", False)):
+            out, ch_stats = reconstruct_symmetric_clean_half(
+                out,
+                symmetry_axis=int(planar_cfg.get("clean_half_mirror_axis", 0)),
+                min_roughness_ratio=float(planar_cfg.get("clean_half_min_roughness_ratio", 1.12)),
+                seam_taubin_iters=int(planar_cfg.get("clean_half_seam_taubin_iters", 6)),
+                max_bbox_dev_pct=float(planar_cfg.get("clean_half_max_bbox_dev_pct", 4.0)),
+            )
+            stage_notes["clean_half_mirror"] = ch_stats
+            if ch_stats.get("applied", False):
+                print(
+                    f"  Clean-half mirror reconstruction (axis={ch_stats.get('symmetry_axis')}, "
+                    f"kept={ch_stats.get('kept_half')}, rough {ch_stats.get('rough_dirty_half'):.4f}->"
+                    f"{ch_stats.get('rough_clean_half'):.4f}, bbox_dev={ch_stats.get('bbox_dev_pct'):.2f}%)"
+                )
+        elif bool(planar_cfg.get("symmetry_support_enable", False)):
+            out, pbs_stats = apply_planar_box_symmetry_support(
+                out,
+                vertex_confidence=reg_v_conf if len(reg_v_conf) == len(out.vertices) else None,
+                artifact_mask=seam_artifact_mask if seam_artifact_mask is not None and len(seam_artifact_mask) == len(out.vertices) else None,
+                structural_mask=seam_structural_mask if seam_structural_mask is not None and len(seam_structural_mask) == len(out.vertices) else None,
+                lock_flat_base_mask=locked_base_mask,
+                low_conf_threshold=float(planar_cfg.get("symmetry_low_conf_threshold", 0.56)),
+                high_conf_threshold=float(planar_cfg.get("symmetry_high_conf_threshold", 0.62)),
+                blend_strength=float(planar_cfg.get("symmetry_blend_strength", 0.40)),
+                max_disp_frac=float(planar_cfg.get("symmetry_max_disp_frac", 0.045)),
+                post_taubin_iters=int(planar_cfg.get("symmetry_post_taubin_iters", 10)),
+                allow_envelope_fallback=bool(planar_cfg.get("box_envelope_fallback_enable", False)),
+                transition_smooth_rings=int(planar_cfg.get("symmetry_transition_rings", 12)),
+                max_rough_increase_ratio=float(planar_cfg.get("symmetry_max_rough_increase_ratio", 1.05)),
+            )
+            stage_notes["planar_box_symmetry_support"] = pbs_stats
+            if pbs_stats.get("applied", False):
+                print(
+                    f"  Planar box symmetry/envelope support: {pbs_stats.get('vertices_adjusted'):,} verts "
+                    f"(sym={pbs_stats.get('symmetry_repaired_vertices'):,}, env={pbs_stats.get('envelope_regularized_vertices'):,}, "
+                    f"bbox_dev={pbs_stats.get('bbox_dev_pct'):.2f}%)"
+                )
 
-    # Detail-preservation guard on high-confidence regions (attenuate or roll back if real detail is lost)
+    # Detail-preservation guard strictly on clean high-confidence & structural regions (excludes classified artifacts)
     guard_cfg = (
         cfg.get("detail_preservation_guard", {})
         if isinstance(cfg.get("detail_preservation_guard"), dict)
         else {}
     )
     if bool(guard_cfg.get("enable", False)) and len(out.vertices) == len(pre_upper_fair_mesh.vertices):
+        _art_excl = seam_artifact_mask if seam_artifact_mask is not None and len(seam_artifact_mask) == len(pre_upper_fair_mesh.vertices) else None
+        _str_inc = seam_structural_mask if seam_structural_mask is not None and len(seam_structural_mask) == len(pre_upper_fair_mesh.vertices) else None
         guard_res = evaluate_detail_preservation_guard(
             pre_upper_fair_mesh,
             out,
@@ -644,11 +774,16 @@ def refine_mesh_with_report(
             max_detail_loss=float(guard_cfg.get("max_detail_loss", 0.38)),
             min_sharpness_retention=float(guard_cfg.get("min_sharpness_retention", 0.58)),
             max_confident_p95_drift_frac=float(guard_cfg.get("max_confident_p95_drift_frac", 0.025)),
+            exclude_artifact_mask=_art_excl,
+            structural_mask=_str_inc,
         )
         if guard_res.get("evaluated", False) and not guard_res.get("passed", True):
             v_pre = np.asarray(pre_upper_fair_mesh.vertices, dtype=np.float64)
             v_aft = np.asarray(out.vertices, dtype=np.float64)
-            blend_w = np.where(reg_v_conf >= float(guard_cfg.get("high_conf_threshold", 0.60)), 0.50, 0.85)[:, None]
+            clean_hi = (reg_v_conf >= float(guard_cfg.get("high_conf_threshold", 0.60)))
+            if _art_excl is not None:
+                clean_hi &= ~_art_excl
+            blend_w = np.where(clean_hi, 0.50, 0.95)[:, None]
             v_att = v_pre + blend_w * (v_aft - v_pre)
             if locked_base_mask is not None and locked_base_coords is not None:
                 v_att[locked_base_mask] = locked_base_coords
@@ -665,6 +800,8 @@ def refine_mesh_with_report(
                 max_detail_loss=float(guard_cfg.get("max_detail_loss", 0.38)),
                 min_sharpness_retention=float(guard_cfg.get("min_sharpness_retention", 0.58)),
                 max_confident_p95_drift_frac=float(guard_cfg.get("max_confident_p95_drift_frac", 0.025)),
+                exclude_artifact_mask=_art_excl,
+                structural_mask=_str_inc,
             )
             if guard_retry.get("passed", False):
                 out = att_mesh
@@ -785,6 +922,8 @@ def refine_mesh_with_report(
     ):
         v_restore = np.asarray(out.vertices, dtype=np.float64).copy()
         v_restore[locked_base_mask] = locked_base_coords
+        if bool(base_lock_cfg.get("align_z0", True)):
+            v_restore[:, 2] = np.maximum(v_restore[:, 2], 0.0)
         out.vertices = o3d.utility.Vector3dVector(v_restore)
         out.compute_triangle_normals()
         out.compute_vertex_normals()
@@ -852,22 +991,89 @@ def refine_mesh_with_report(
             f"z_min={pr_gate_stats.get('z_min')} | p05_wall={pr_gate_stats.get('wall_thickness', {}).get('p05_wall_thickness')}"
         )
 
-    if not is_mesh_watertight(out) and len(out.triangles) > 0:
+    is_through_hole_target = (
+        str(learned_memory_info.get("surface_type", "")) == "matte_spoked_rim"
+        or "wheel" in eff_prompt.lower()
+        or "nan" in eff_prompt.lower()
+        or "wheel" in sample_name.lower()
+        or bool(cfg.get("preserve_holes", False))
+    )
+    has_nm_after = len(out.get_non_manifold_edges(allow_boundary_edges=True)) > 0
+    if (not is_mesh_watertight(out) or has_nm_after) and len(out.triangles) > 0:
         if diag_before.is_watertight:
             out = repair_mesh_watertight_direct(out)
         elif not out.has_triangle_uvs():
-            # Close residual micro-cracks / pinch vertices left after remeshing (<= 60 boundary edges)
-            # without ever bridging large genuine open borders.
-            t_chk = np.asarray(out.triangles, dtype=np.int32)
-            e_chk = np.vstack([np.sort(t_chk[:, [0, 1]], 1), np.sort(t_chk[:, [1, 2]], 1), np.sort(t_chk[:, [2, 0]], 1)])
-            _, c_chk = np.unique(e_chk[:, 0].astype(np.int64) * (len(out.vertices) + 1) + e_chk[:, 1], return_counts=True)
-            n_bnd_chk = int(np.sum(c_chk == 1))
-            if n_bnd_chk <= 60 and len(out.get_non_manifold_vertices()) <= 60:
-                src_v = np.asarray(out.vertices, dtype=np.float64)
-                src_c = np.asarray(out.vertex_colors, dtype=np.float64) if out.has_vertex_colors() and len(out.vertex_colors) == len(src_v) else None
-                out = repair_mesh_watertight_direct(out, pts_ref=src_v, colors_ref=src_c)
+            src_v = np.asarray(out.vertices, dtype=np.float64)
+            src_c = (
+                np.asarray(out.vertex_colors, dtype=np.float64)
+                if out.has_vertex_colors() and len(out.vertex_colors) == len(src_v)
+                else None
+            )
+            if (not is_through_hole_target) and (
+                bool(base_lock_cfg.get("enable", False)) or bool(interp_cfg.get("enable", False))
+            ):
+                # Closed solid target (box/book/mouse/jar): repair residual non-manifold edges & cracks to watertight
+                repaired_solid = repair_mesh_watertight_direct(out, pts_ref=src_v, colors_ref=src_c)
+                if is_mesh_watertight(repaired_solid) and len(repaired_solid.triangles) >= int(0.80 * len(out.triangles)):
+                    out = repaired_solid
+            else:
+                # Close residual micro-cracks / pinch vertices left after remeshing (<= 60 boundary edges)
+                # without ever bridging large genuine open borders or spoke through-holes.
+                t_chk = np.asarray(out.triangles, dtype=np.int32)
+                e_chk = np.vstack([
+                    np.sort(t_chk[:, [0, 1]], 1),
+                    np.sort(t_chk[:, [1, 2]], 1),
+                    np.sort(t_chk[:, [2, 0]], 1),
+                ])
+                _, c_chk = np.unique(
+                    e_chk[:, 0].astype(np.int64) * (len(out.vertices) + 1) + e_chk[:, 1], return_counts=True
+                )
+                n_bnd_chk = int(np.sum(c_chk == 1))
+                if n_bnd_chk <= 60 and len(out.get_non_manifold_vertices()) <= 60:
+                    out = repair_mesh_watertight_direct(out, pts_ref=src_v, colors_ref=src_c)
 
     _restore_attributes(out, v_colors, tri_uvs, mat_ids)
+
+    # Final Z = 0 floor clamp & scale-relative collinear degenerate-triangle relaxation
+    if len(out.vertices) > 0 and len(out.triangles) > 0:
+        vw = np.asarray(out.vertices, dtype=np.float64).copy()
+        tw = np.asarray(out.triangles, dtype=np.int32)
+        enforce_z0 = bool(base_lock_cfg.get("enable", False)) and bool(base_lock_cfg.get("align_z0", True))
+        if enforce_z0:
+            z_low = float(vw[:, 2].min())
+            if z_low < 0.0:
+                # Clamp tiny negative skirt dips to Z = 0.0 while keeping the flat base grounded
+                diag_z = max(float(np.linalg.norm(vw.max(axis=0) - vw.min(axis=0))), 1.0e-6)
+                if abs(z_low) <= 0.015 * diag_z:
+                    vw[:, 2] = np.maximum(vw[:, 2], 0.0)
+                else:
+                    vw[:, 2] -= z_low
+            elif z_low > 1.0e-7:
+                vw[:, 2] -= z_low
+
+        diag_w = max(float(np.linalg.norm(vw.max(axis=0) - vw.min(axis=0))), 1.0e-6)
+        eps_a = max(1.0e-11, 5.0e-10 * diag_w * diag_w)
+        for _ in range(3):
+            a_tri = 0.5 * np.linalg.norm(
+                np.cross(vw[tw[:, 1]] - vw[tw[:, 0]], vw[tw[:, 2]] - vw[tw[:, 0]]), axis=1
+            )
+            bad_t = np.nonzero(a_tri <= eps_a)[0]
+            if len(bad_t) == 0:
+                break
+            z_floor = float(vw[:, 2].min())
+            for bv in np.unique(tw[bad_t].ravel()):
+                inc = tw[np.any(tw == bv, axis=1)].ravel()
+                nbrs = inc[inc != bv]
+                if len(nbrs) > 0:
+                    m_nb = np.mean(vw[nbrs], axis=0)
+                    if enforce_z0 and abs(vw[bv, 2] - z_floor) <= 1.0e-4:
+                        vw[bv, :2] = 0.70 * vw[bv, :2] + 0.30 * m_nb[:2]
+                    else:
+                        vw[bv] = 0.75 * vw[bv] + 0.25 * m_nb
+        if enforce_z0:
+            vw[:, 2] = np.maximum(vw[:, 2], 0.0)
+        out.vertices = o3d.utility.Vector3dVector(vw)
+
     out.compute_triangle_normals()
     out.compute_vertex_normals()
 

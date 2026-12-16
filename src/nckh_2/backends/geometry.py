@@ -1692,6 +1692,7 @@ def seal_micro_pinholes_preserve_through_holes(
     max_pinhole_diam_frac: float = 0.045,
     max_pinhole_vol_frac: float = 0.004,
     smooth_sigma: float = 0.85,
+    fill_internal_cavities: bool = False,
 ) -> tuple[o3d.geometry.TriangleMesh, dict[str, Any]]:
     """Seal tiny closed-manifold pinholes piercing thin rims/spokes while strictly keeping large through-holes open.
 
@@ -1699,11 +1700,20 @@ def seal_micro_pinholes_preserve_through_holes(
       - Only disconnected void components bridged by ``close_vox`` whose physical diameter is
         ``<= max_pinhole_diam_frac * diag`` AND volume ``<= max_pinhole_vol_frac * solid_voxels``
         are sealed.
-      - Large spoke/hub through-holes remain completely untouched.
-      - If zero micro-pinholes are detected (or if reconstruction would degrade watertightness),
+      - When ``fill_internal_cavities=True`` (for closed solid classes without through-holes such
+        as bottles/cylinders/boxes), any fully enclosed interior parity cavities created by
+        self-intersecting MVS folds are also flood-filled solid via ``binary_fill_holes``.
+      - Large spoke/hub through-holes remain completely untouched when ``fill_internal_cavities=False``.
+      - If zero micro-pinholes/cavities are detected (or if reconstruction would degrade watertightness),
         returns the original mesh untouched.
     """
-    from scipy.ndimage import binary_closing, distance_transform_edt, gaussian_filter, label as nd_label
+    from scipy.ndimage import (
+        binary_closing,
+        binary_fill_holes,
+        distance_transform_edt,
+        gaussian_filter,
+        label as nd_label,
+    )
 
     out = o3d.geometry.TriangleMesh(mesh)
     verts = np.asarray(out.vertices, dtype=np.float64)
@@ -1756,40 +1766,53 @@ def seal_micro_pinholes_preserve_through_holes(
         return out, {"applied": False, "reason": "empty_occupancy", "pinholes_sealed": 0}
 
     closed = binary_closing(occ, iterations=max(1, int(close_vox)))
+    internal_cavities_filled = 0
+    if bool(fill_internal_cavities):
+        filled_solid = binary_fill_holes(closed)
+        cavity_vox = filled_solid & (~closed)
+        internal_cavities_filled = int(np.sum(cavity_vox))
+        closed = filled_solid
     diff = closed & (~occ)
     if not np.any(diff):
         return out, {"applied": False, "reason": "no_micro_pinholes_found", "pinholes_sealed": 0}
 
-    labeled, n_comp = nd_label(diff)
-    max_vox = max(8, int(round(float(max_pinhole_vol_frac) * solid_vox)))
-    max_diam_vox = max(2.0, (float(max_pinhole_diam_frac) * diag) / pitch)
+    if bool(fill_internal_cavities):
+        # For closed genus-0 solids (bottles/cylinders/boxes), seal both micro-pinholes and enclosed parity cavities
+        occ_sealed = binary_fill_holes(closed)
+        pinhole_mask = occ_sealed & (~occ)
+        n_sealed = int(nd_label(pinhole_mask)[1])
+        n_skipped_large = 0
+    else:
+        labeled, n_comp = nd_label(diff)
+        max_vox = max(8, int(round(float(max_pinhole_vol_frac) * solid_vox)))
+        max_diam_vox = max(2.0, (float(max_pinhole_diam_frac) * diag) / pitch)
 
-    pinhole_mask = np.zeros_like(occ, dtype=bool)
-    n_sealed = 0
-    n_skipped_large = 0
-    for cid in range(1, n_comp + 1):
-        cm = labeled == cid
-        cnt = int(np.sum(cm))
-        if cnt < 2:
-            continue
-        coords = np.argwhere(cm)
-        span = (coords.max(axis=0) - coords.min(axis=0) + 1).astype(np.float64)
-        diam_vox = float(np.linalg.norm(span))
-        if cnt <= max_vox and diam_vox <= max_diam_vox:
-            pinhole_mask |= cm
-            n_sealed += 1
-        else:
-            n_skipped_large += 1
+        pinhole_mask = np.zeros_like(occ, dtype=bool)
+        n_sealed = 0
+        n_skipped_large = 0
+        for cid in range(1, n_comp + 1):
+            cm = labeled == cid
+            cnt = int(np.sum(cm))
+            if cnt < 2:
+                continue
+            coords = np.argwhere(cm)
+            span = (coords.max(axis=0) - coords.min(axis=0) + 1).astype(np.float64)
+            diam_vox = float(np.linalg.norm(span))
+            if cnt <= max_vox and diam_vox <= max_diam_vox:
+                pinhole_mask |= cm
+                n_sealed += 1
+            else:
+                n_skipped_large += 1
 
-    if n_sealed == 0:
-        return out, {
-            "applied": False,
-            "reason": "no_qualifying_micro_pinholes",
-            "pinholes_sealed": 0,
-            "large_voids_preserved": n_skipped_large,
-        }
+        if n_sealed == 0:
+            return out, {
+                "applied": False,
+                "reason": "no_qualifying_micro_pinholes",
+                "pinholes_sealed": 0,
+                "large_voids_preserved": n_skipped_large,
+            }
 
-    occ_sealed = occ | pinhole_mask
+        occ_sealed = occ | pinhole_mask
     sdf = distance_transform_edt(~occ_sealed) - distance_transform_edt(occ_sealed)
     if float(smooth_sigma) > 0.0:
         sdf = gaussian_filter(sdf, sigma=float(smooth_sigma))
@@ -1838,7 +1861,300 @@ def seal_micro_pinholes_preserve_through_holes(
         "reason": "micro_pinholes_sealed_through_holes_preserved",
         "pinholes_sealed": n_sealed,
         "pinhole_voxels_filled": int(np.sum(pinhole_mask)),
+        "internal_cavity_voxels_filled": internal_cavities_filled,
         "large_voids_preserved": n_skipped_large,
         "tris_before": len(tris),
         "tris_after": len(rebuilt.triangles),
+    }
+
+
+def clean_pointcloud_anti_spike_and_voids(
+    pc: o3d.geometry.PointCloud,
+    sor_nb: int = 24,
+    sor_std_ratio: float = 2.2,
+    normal_k: int = 20,
+    max_normal_div_deg: float = 45.0,
+    smooth_normal_iters: int = 2,
+    preserve_min_ratio: float = 0.70,
+) -> tuple[o3d.geometry.PointCloud, dict[str, Any]]:
+    """Filter stray hanging wisps/outliers and unify divergent local normals before Poisson meshing.
+
+    Prevents Poisson surface reconstruction from inflating stray floating dots or flipped
+    normals (> ``max_normal_div_deg``) into sharp spikes, creases, or folded pockets, while
+    guaranteeing at least ``preserve_min_ratio`` of the input points survive.
+    """
+    pts = np.asarray(pc.points, dtype=np.float64)
+    n_in = len(pts)
+    if n_in < 60:
+        return o3d.geometry.PointCloud(pc), {"applied": False, "reason": "too_few_points", "points_before": n_in}
+
+    # 1. Statistical outlier filter removes hanging wisps & isolated floating specks
+    k_sor = min(int(sor_nb), max(6, n_in - 1))
+    cleaned, ind_sor = pc.remove_statistical_outlier(nb_neighbors=k_sor, std_ratio=float(sor_std_ratio))
+    if len(cleaned.points) < int(float(preserve_min_ratio) * n_in):
+        cleaned = o3d.geometry.PointCloud(pc)
+        n_sor_removed = 0
+    else:
+        n_sor_removed = n_in - len(cleaned.points)
+
+    pts_c = np.asarray(cleaned.points, dtype=np.float64)
+    n_c = len(pts_c)
+    if not cleaned.has_normals() or len(cleaned.normals) != n_c:
+        cleaned.estimate_normals(o3d.geometry.KDTreeSearchParamKNN(knn=min(int(normal_k), n_c)))
+        cleaned.orient_normals_consistent_tangent_plane(min(15, n_c - 1))
+
+    norms = np.asarray(cleaned.normals, dtype=np.float64).copy()
+    norms = np.divide(norms, np.maximum(np.linalg.norm(norms, axis=1, keepdims=True), 1.0e-12))
+
+    # 2. Bilateral k-NN normal unification + pruning severely inverted/divergent normals
+    n_norm_removed = 0
+    bad_before_pct = 0.0
+    bad_after_pct = 0.0
+    if cKDTree is not None and n_c >= 30:
+        tree = cKDTree(pts_c)
+        k_n = min(int(normal_k), n_c)
+        _, idx = tree.query(pts_c, k=k_n, workers=-1)
+        nbr_idx = idx[:, 1:] if k_n > 1 else idx
+
+        n_avg = np.mean(norms[nbr_idx], axis=1)
+        n_avg = np.divide(n_avg, np.maximum(np.linalg.norm(n_avg, axis=1, keepdims=True), 1.0e-12))
+        ang_b = np.degrees(np.arccos(np.clip(np.sum(norms * n_avg, axis=1), -1.0, 1.0)))
+        bad_before_pct = 100.0 * float(np.mean(ang_b > float(max_normal_div_deg)))
+
+        # Bilateral normal smoothing: blends normals smoothly while preserving crisp 90-deg edges
+        cos_edge = float(np.cos(np.radians(35.0)))
+        for _ in range(max(1, int(smooth_normal_iters))):
+            n_nbr = norms[nbr_idx]  # (N, K-1, 3)
+            dots = np.einsum("ij,ikj->ik", norms, n_nbr)
+            # Align only neighbors on the same side of a crisp edge, or re-orient flipped outliers
+            w_bilat = np.where(dots >= cos_edge, np.maximum(dots, 0.0) ** 2, 0.05)
+            w_sum = np.maximum(np.sum(w_bilat, axis=1, keepdims=True), 1.0e-9)
+            n_new = np.sum(n_nbr * w_bilat[:, :, None], axis=1) / w_sum
+            n_new = np.divide(n_new, np.maximum(np.linalg.norm(n_new, axis=1, keepdims=True), 1.0e-12))
+            # Flip severely inverted single-point normals (dot < -0.2) toward local neighborhood mean
+            avg_all = np.mean(n_nbr, axis=1)
+            avg_all = np.divide(avg_all, np.maximum(np.linalg.norm(avg_all, axis=1, keepdims=True), 1.0e-12))
+            flipped = np.sum(norms * avg_all, axis=1) < -0.2
+            norms = np.where(flipped[:, None], avg_all, n_new)
+
+        n_avg_a = np.mean(norms[nbr_idx], axis=1)
+        n_avg_a = np.divide(n_avg_a, np.maximum(np.linalg.norm(n_avg_a, axis=1, keepdims=True), 1.0e-12))
+        ang_a = np.degrees(np.arccos(np.clip(np.sum(norms * n_avg_a, axis=1), -1.0, 1.0)))
+        bad_after_pct = 100.0 * float(np.mean(ang_a > float(max_normal_div_deg)))
+
+        # Prune remaining severely divergent outlier points (> 75 deg after smoothing) if safe
+        keep_n = ang_a <= 75.0
+        if int(np.sum(keep_n)) >= int(float(preserve_min_ratio) * n_in) and int(np.sum(~keep_n)) > 0:
+            n_norm_removed = int(np.sum(~keep_n))
+            cleaned = cleaned.select_by_index(np.nonzero(keep_n)[0].tolist())
+            cleaned.normals = o3d.utility.Vector3dVector(norms[keep_n])
+        else:
+            cleaned.normals = o3d.utility.Vector3dVector(norms)
+
+    return cleaned, {
+        "applied": True,
+        "points_before": n_in,
+        "points_after": len(cleaned.points),
+        "sor_outliers_removed": n_sor_removed,
+        "divergent_normal_points_removed": n_norm_removed,
+        "bad_normal_gt_thr_before_pct": round(bad_before_pct, 2),
+        "bad_normal_gt_thr_after_pct": round(bad_after_pct, 2),
+    }
+
+
+def discover_external_reference_mesh(
+    sample_dir: Path | None,
+    output_dir: Path | None,
+) -> Path | None:
+    """Auto-detect an optional external reference mesh (.obj/.ply/.glb) for occluded-surface interpolation."""
+    exts = (".obj", ".ply", ".glb")
+    search_dirs: list[Path] = []
+    for base in (sample_dir, output_dir):
+        if base is None or not Path(base).exists():
+            continue
+        p = Path(base)
+        search_dirs.extend([p / "reference", p / "references", p / "ref_mesh", p])
+
+    for d in search_dirs:
+        if not d.exists() or not d.is_dir():
+            continue
+        for f in sorted(d.iterdir()):
+            if not f.is_file() or f.suffix.lower() not in exts:
+                continue
+            low = f.stem.lower()
+            if d.name.lower() in ("reference", "references", "ref_mesh") or any(
+                tok in low for tok in ("reference", "ref_mesh", "occluded_ref", "prior_ref")
+            ):
+                return f
+    return None
+
+
+def blend_occluded_reference_mesh_safely(
+    target_mesh: o3d.geometry.TriangleMesh,
+    ref_mesh: o3d.geometry.TriangleMesh,
+    vertex_confidence: np.ndarray | None = None,
+    structural_mask: np.ndarray | None = None,
+    lock_flat_base_mask: np.ndarray | None = None,
+    low_conf_threshold: float = 0.45,
+    max_blend_strength: float = 0.55,
+    max_disp_frac: float = 0.05,
+    max_bbox_dev_pct: float = 4.5,
+    max_scale_mismatch_ratio: float = 1.35,
+    min_icp_fitness: float = 0.40,
+) -> tuple[o3d.geometry.TriangleMesh, dict[str, Any]]:
+    """Align an external reference mesh and blend ONLY into occluded/low-confidence regions.
+
+    Safety guardrails:
+      1. Treats external reference geometry as strictly lower-confidence than direct MVS data:
+         high-confidence vertices (``conf >= low_conf_threshold``), ``structural_mask``, and
+         ``lock_flat_base_mask`` receive zero displacement.
+      2. Rejects reference meshes whose aspect-ratio proportions contradict the target mesh
+         or whose post-ICP overlap fitness is below ``min_icp_fitness``.
+      3. Automatically rolls back if watertightness, non-manifold count, or bounding-box
+         deviation exceeds ``max_bbox_dev_pct``.
+    """
+    from scipy import sparse
+
+    out = o3d.geometry.TriangleMesh(target_mesh)
+    vt = np.asarray(out.vertices, dtype=np.float64).copy()
+    tt = np.asarray(out.triangles, dtype=np.int32)
+    vr_orig = np.asarray(ref_mesh.vertices, dtype=np.float64)
+    n_v = len(vt)
+    if n_v < 50 or len(tt) < 30 or len(vr_orig) < 50:
+        return out, {"applied": False, "rolled_back": False, "reason": "mesh_too_small"}
+
+    t_min, t_max = vt.min(axis=0), vt.max(axis=0)
+    t_ext = np.maximum(t_max - t_min, 1.0e-6)
+    t_diag = float(np.linalg.norm(t_ext))
+    t_center = 0.5 * (t_min + t_max)
+
+    r_min, r_max = vr_orig.min(axis=0), vr_orig.max(axis=0)
+    r_ext = np.maximum(r_max - r_min, 1.0e-6)
+    r_diag = float(np.linalg.norm(r_ext))
+    r_center = 0.5 * (r_min + r_max)
+
+    # 1. Proportion compatibility check (sorted axis ratios) before scaling
+    t_ratios = np.sort(t_ext) / max(float(np.max(t_ext)), 1.0e-6)
+    r_ratios = np.sort(r_ext) / max(float(np.max(r_ext)), 1.0e-6)
+    prop_mismatch = float(np.max(np.maximum(t_ratios / np.maximum(r_ratios, 1.0e-4), r_ratios / np.maximum(t_ratios, 1.0e-4))))
+    if prop_mismatch > float(max_scale_mismatch_ratio):
+        return out, {
+            "applied": False,
+            "rolled_back": True,
+            "reason": f"reference_proportion_mismatch({prop_mismatch:.2f}>{max_scale_mismatch_ratio:.2f})",
+            "proportion_mismatch": round(prop_mismatch, 3),
+        }
+
+    # 2. Uniform scale + centroid alignment + ICP refinement
+    scale_f = t_diag / max(r_diag, 1.0e-6)
+    vr_aligned = (vr_orig - r_center) * scale_f + t_center
+
+    pc_t = o3d.geometry.PointCloud()
+    pc_t.points = o3d.utility.Vector3dVector(vt[:: max(1, n_v // 6000)])
+    pc_r = o3d.geometry.PointCloud()
+    pc_r.points = o3d.utility.Vector3dVector(vr_aligned[:: max(1, len(vr_aligned) // 6000)])
+    reg = o3d.pipelines.registration.registration_icp(
+        pc_r,
+        pc_t,
+        max_correspondence_distance=0.06 * t_diag,
+        init=np.eye(4),
+        estimation_method=o3d.pipelines.registration.TransformationEstimationPointToPoint(),
+        criteria=o3d.pipelines.registration.ICPConvergenceCriteria(max_iteration=35),
+    )
+    if float(reg.fitness) < float(min_icp_fitness):
+        return out, {
+            "applied": False,
+            "rolled_back": True,
+            "reason": f"low_icp_alignment_fitness({reg.fitness:.3f}<{min_icp_fitness:.2f})",
+            "icp_fitness": round(float(reg.fitness), 4),
+        }
+
+    T = np.asarray(reg.transformation, dtype=np.float64)
+    vr_icp = (vr_aligned @ T[:3, :3].T) + T[:3, 3]
+
+    # 3. Strict confidence gating: ONLY blend vertices with v_conf < low_conf_threshold
+    if vertex_confidence is not None and len(vertex_confidence) == n_v:
+        vc = np.clip(np.asarray(vertex_confidence, dtype=np.float64), 0.0, 1.0)
+    else:
+        vc = np.full(n_v, 0.5, dtype=np.float64)
+
+    pinned = vc >= float(low_conf_threshold)
+    if structural_mask is not None and len(structural_mask) == n_v:
+        pinned |= np.asarray(structural_mask, dtype=bool)
+    if lock_flat_base_mask is not None and len(lock_flat_base_mask) == n_v:
+        pinned |= np.asarray(lock_flat_base_mask, dtype=bool)
+
+    low_m = ~pinned
+    n_low = int(np.sum(low_m))
+    if n_low < 10:
+        return out, {
+            "applied": False,
+            "rolled_back": False,
+            "reason": "no_occluded_low_confidence_vertices",
+            "icp_fitness": round(float(reg.fitness), 4),
+        }
+
+    if cKDTree is None:
+        return out, {"applied": False, "rolled_back": False, "reason": "scipy_kdtree_unavailable"}
+
+    tree_ref = cKDTree(vr_icp)
+    dists, nn_idx = tree_ref.query(vt, k=1, workers=-1)
+    disp_vec = vr_icp[nn_idx] - vt
+
+    # Build 1-ring adjacency for smooth boundary feathering
+    edges = np.vstack([tt[:, [0, 1]], tt[:, [1, 2]], tt[:, [2, 0]]])
+    rows = np.concatenate([edges[:, 0], edges[:, 1]])
+    cols = np.concatenate([edges[:, 1], edges[:, 0]])
+    adj = sparse.csr_matrix((np.ones(len(rows), dtype=np.float64), (rows, cols)), shape=(n_v, n_v))
+    adj.sum_duplicates()
+    adj.data[:] = 1.0
+    deg = np.asarray(adj.sum(axis=1)).ravel()
+    W = sparse.diags(np.where(deg > 0, 1.0 / np.maximum(deg, 1.0), 0.0)) @ adj
+
+    raw_w = np.where(low_m, float(max_blend_strength) * np.clip(1.0 - vc / max(float(low_conf_threshold), 1e-6), 0.0, 1.0), 0.0)
+    # 2-ring smooth of blend weight for seamless transition, then strictly zero pinned vertices
+    smooth_w = W @ (W @ raw_w)
+    smooth_w = np.where(pinned, 0.0, smooth_w)
+
+    max_disp = float(max_disp_frac) * t_diag
+    step = smooth_w[:, None] * disp_vec
+    step_n = np.linalg.norm(step, axis=1, keepdims=True)
+    step = step * np.minimum(1.0, max_disp / np.maximum(step_n, 1.0e-12))
+
+    v_new = vt + step
+    v_new[pinned] = vt[pinned]
+
+    cand = o3d.geometry.TriangleMesh(out)
+    cand.vertices = o3d.utility.Vector3dVector(v_new)
+    cand.compute_triangle_normals()
+    cand.compute_vertex_normals()
+
+    # 4. Hard rollback gate (watertight, non-manifold, bbox deviation)
+    wt_before = is_mesh_watertight(out)
+    wt_after = is_mesh_watertight(cand)
+    nm_after = len(cand.get_non_manifold_edges(allow_boundary_edges=True))
+    new_ext = cand.get_axis_aligned_bounding_box().get_extent()
+    dim_dev_pct = [
+        abs(float(new_ext[i]) - float(t_ext[i])) / max(float(t_ext[i]), 1e-9) * 100.0
+        for i in range(3)
+    ]
+    if (wt_before and not wt_after) or nm_after > 0 or max(dim_dev_pct) > float(max_bbox_dev_pct):
+        return out, {
+            "applied": False,
+            "rolled_back": True,
+            "reason": f"post_blend_gate_failed(wt={wt_after},nm={nm_after},max_dim_dev={max(dim_dev_pct):.2f}%)",
+            "icp_fitness": round(float(reg.fitness), 4),
+        }
+
+    p95_disp = float(np.percentile(np.linalg.norm(v_new[low_m] - vt[low_m], axis=1), 95))
+    return cand, {
+        "applied": True,
+        "rolled_back": False,
+        "icp_fitness": round(float(reg.fitness), 4),
+        "icp_inlier_rmse": round(float(reg.inlier_rmse), 5),
+        "scale_factor": round(float(scale_f), 4),
+        "occluded_vertices_blended": n_low,
+        "pinned_high_conf_vertices": int(np.sum(pinned)),
+        "p95_disp_frac_diag": round(p95_disp / t_diag, 5),
+        "max_dim_dev_pct": round(max(dim_dev_pct), 2),
     }

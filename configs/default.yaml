@@ -481,6 +481,15 @@ mesh_refine:             # Buoc 5: Pipeline tinh chinh, remesh & kiem dinh 6 mat
     max_detail_loss: 0.38            # Max allowed detail loss score on high-confidence regions
     min_sharpness_retention: 0.58    # Minimum retained sharpness ratio before attenuating/rolling back
     max_confident_p95_drift_frac: 0.025 # Max allowed P95 drift on high-confidence regions
+  seam_artifact_suppression:
+    enable: false                    # Enabled automatically via learned profiles to strip misaligned seam scars
+    low_conf_threshold: 0.58         # Confidence below which peeling/off-surface patches are tagged as artifacts
+    structural_conf_threshold: 0.62  # High-confidence sharp features strictly preserved as structural_details
+    envelope_rings: 10               # Smooth local envelope rings bridging layered seam scars
+    envelope_pull: 0.72              # Selective pull strictly on misaligned_seam_artifacts
+    taubin_iters: 14                 # Volume-preserving Taubin polish strictly on artifact vertices
+    max_disp_frac: 0.028             # Hard displacement cap <= 2.8% diag
+    min_groove_span_frac: 0.08       # Continuous sharp chains >= 8% diag preserved as structural_details
   print_ready:
     enable: false                    # Opt-in --print-ready mode: parametric/symmetric CAD cleanup + 3D-print gate (.stl)
     wheel_voxel_res: 160             # Analytical SDF resolution for clean spoked wheel reconstruction

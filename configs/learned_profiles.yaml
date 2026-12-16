@@ -7,6 +7,9 @@ metadata:
     planar_box: 9
     glossy_curved: 16
   updated_with_print_ready_at: '2026-12-07T16:48:18'
+  last_self_loop_10iters_at: '2026-12-13T18:04:14'
+  last_batch_audit_at: '2026-12-14T03:11:19'
+  last_hinh1_10_upgrade_at: '2026-12-14T09:53:45'
 depth:
   void_fill_pixel_stride: 3
   void_fill_mask_erode_px: 4
@@ -61,13 +64,28 @@ surface_profiles:
         align_z0: true
       planar_restoration:
         enable: true
-        base_strength: 0.65
+        base_strength: 0.76
         max_planar_dev_frac: 0.032
         max_disp_frac: 0.022
-        min_side_support_ratio: 0.32
-        normal_align_cos: 0.82
+        min_side_support_ratio: 0.18
+        normal_align_cos: 0.79
         flat_pin_frac: 0.012
-        post_taubin_iters: 4
+        post_taubin_iters: 24
+        artifact_max_dev_frac: 0.18
+        artifact_max_disp_frac: 0.14
+        artifact_strength: 0.90
+        clean_half_mirror_enable: true
+        clean_half_mirror_axis: 0
+        clean_half_min_roughness_ratio: 1.12
+        clean_half_seam_taubin_iters: 6
+        clean_half_max_bbox_dev_pct: 4.0
+        symmetry_support_enable: true
+        symmetry_blend_strength: 0.92
+        symmetry_max_disp_frac: 0.20
+        symmetry_post_taubin_iters: 24
+        symmetry_transition_rings: 6
+        symmetry_max_rough_increase_ratio: 1.35
+        box_envelope_fallback_enable: false
       detail_preservation_guard:
         enable: true
         high_conf_threshold: 0.6
@@ -75,6 +93,18 @@ surface_profiles:
         max_detail_loss: 0.35
         min_sharpness_retention: 0.62
         max_confident_p95_drift_frac: 0.02
+      seam_artifact_suppression:
+        enable: true
+        low_conf_threshold: 0.6
+        structural_conf_threshold: 0.62
+        envelope_rings: 10
+        envelope_pull: 0.82
+        taubin_iters: 16
+        max_disp_frac: 0.028
+        min_groove_span_frac: 0.08
+        use_principal_planes: true
+        axis_align_cos: 0.85
+        planar_off_frac: 0.015
       base_seam_smoothing:
         enable: true
         band_z_lo_frac: 0.015
@@ -128,6 +158,7 @@ surface_profiles:
         max_pinhole_diam_frac: 0.065
         max_pinhole_vol_frac: 0.015
         smooth_sigma: 0.9
+        fill_internal_cavities: true
       remesh:
         enable: true
         preserve_uvs: false
@@ -148,18 +179,19 @@ surface_profiles:
         flat_pin_frac: 0.015
         protect_boundary: true
         envelope_rings: 10
-        envelope_pull: 0.65
+        envelope_pull: 0.68
         groove_protect_weight: 0.12
         min_groove_span_frac: 0.08
       cylinder_axisymmetric_fairing:
         enable: true
         min_circularity_ratio: 0.7
         n_z_bins: 120
-        body_radial_strength: 0.92
-        nozzle_radial_strength: 0.78
-        max_radial_disp_frac: 0.065
+        body_radial_strength: 0.93
+        nozzle_radial_strength: 0.8
+        max_radial_disp_frac: 0.085
         flat_pin_frac: 0.015
         post_taubin_iters: 12
+        nozzle_collar_radial_clamp: true
       base_seam_smoothing:
         enable: true
         band_z_lo_frac: 0.02
@@ -174,6 +206,15 @@ surface_profiles:
         max_detail_loss: 0.4
         min_sharpness_retention: 0.55
         max_confident_p95_drift_frac: 0.035
+      seam_artifact_suppression:
+        enable: true
+        low_conf_threshold: 0.6
+        structural_conf_threshold: 0.65
+        envelope_rings: 10
+        envelope_pull: 0.78
+        taubin_iters: 16
+        max_disp_frac: 0.032
+        min_groove_span_frac: 0.08
       cleanup:
         suppress_blisters: true
         blister_sigma_threshold: 2.2
@@ -201,13 +242,28 @@ surface_profiles:
       void_fill_max_3d_depth_err_frac: 0.012
       void_fill_mask_min_consistency: 0.85
     mesh_export:
-      pre_poisson_sor_std_ratio: 2.8
-      mls_outlier_sigma: 2.5
+      stat_ratio: 2.2
+      stat_ratio_min: 1.8
+      cluster_min_ratio: 0.03
+      pre_poisson_sor_std_ratio: 3.2
+      pre_poisson_silhouette_trim_enable: true
+      pre_poisson_silhouette_margin_frac: 0.018
+      mls_iter: 2
+      mls_neighbors: 32
+      mls_alpha: 0.72
+      mls_radius_frac: 0.032
+      mls_weight_bandwidth_frac: 0.020
+      mls_outlier_sigma: 4.0
+      poisson_depth: 8
       normal_smooth_sigma_deg: 24.0
       planar_base_cap: true
+      solid_base_max_skirt_frac: 0.14
+      solid_base_z_percentile: 2.0
+      solid_base_erode_iters: 2
       symmetry_completion_enable: true
-      pre_poisson_normal_consistency_deg: 62.0
-      pre_poisson_density_mad_sigma: 3.2
+      pre_poisson_normal_consistency_deg: 65.0
+      pre_poisson_density_mad_sigma: 3.5
+      anti_spike_preserve_min_ratio: 0.94
     mesh_refine:
       target_isolation:
         enable: true
@@ -223,30 +279,38 @@ surface_profiles:
       base_seam_smoothing:
         enable: true
         band_z_lo_frac: 0.02
-        band_z_hi_frac: 0.16
+        band_z_hi_frac: 0.14
         flat_pin_frac: 0.015
         iterations: 8
         max_disp_frac: 0.012
+      pre_smooth_lump_pit_trim:
+        enable: true
+        envelope_rings: 48
+        mad_sigma: 1.35
+        min_dev_frac: 0.002
+        pull_strength: 0.92
+        max_disp_frac: 0.045
+        silhouette_trim_enable: true
       flank_pitting_cleanup:
         enable: true
-        roughness_sigma: 1.2
-        iterations: 16
-        max_disp_frac: 0.028
+        roughness_sigma: 1.05
+        iterations: 28
+        max_disp_frac: 0.038
         flat_pin_frac: 0.015
         protect_boundary: true
-        envelope_rings: 10
-        envelope_pull: 0.65
+        envelope_rings: 24
+        envelope_pull: 0.75
         groove_protect_weight: 0.08
         min_groove_span_frac: 0.08
       bilateral_symmetry_fairing:
         enable: true
         symmetry_axis: 1
-        blend_strength: 0.58
-        max_asym_blend_frac: 0.045
-        max_disp_frac: 0.024
+        blend_strength: 0.72
+        max_asym_blend_frac: 0.065
+        max_disp_frac: 0.035
         min_symmetry_overlap: 0.78
         flat_pin_frac: 0.015
-        post_taubin_iters: 5
+        post_taubin_iters: 14
       anisotropic_groove_smoothing:
         enable: true
         iterations: 10
@@ -261,6 +325,15 @@ surface_profiles:
         max_detail_loss: 0.38
         min_sharpness_retention: 0.58
         max_confident_p95_drift_frac: 0.025
+      seam_artifact_suppression:
+        enable: true
+        low_conf_threshold: 0.56
+        structural_conf_threshold: 0.62
+        envelope_rings: 10
+        envelope_pull: 0.68
+        taubin_iters: 14
+        max_disp_frac: 0.024
+        min_groove_span_frac: 0.08
       print_ready:
         shell_voxel_res: 150
         shell_symmetry_blend: 0.65
@@ -313,6 +386,8 @@ surface_profiles:
         max_pinhole_diam_frac: 0.045
         max_pinhole_vol_frac: 0.004
         smooth_sigma: 0.85
+        fill_internal_cavities: false
+      align_upright: true
       base_seam_smoothing:
         enable: false
       flank_pitting_cleanup:
@@ -322,7 +397,7 @@ surface_profiles:
         max_disp_frac: 0.015
         protect_boundary: true
         envelope_rings: 4
-        envelope_pull: 0.30
+        envelope_pull: 0.3
         groove_protect_weight: 0.15
         min_groove_span_frac: 0.08
       bilateral_symmetry_fairing:
@@ -351,8 +426,9 @@ caution_lessons:
   severity: high
   trigger: large_angular_gap(96.7deg) + narrow_elevation_span(3.4deg) + fusion_min_num_pixels=2
   avoid_setting: aggressive_global_smoothing_without_planar_cap_or_detail_guard
-  remediation: Enable confidence-aware planar_restoration (max_planar_dev_frac=0.032) + detail_preservation_guard
-    (min_sharpness_retention=0.62) so real lid grooves/edges survive while noisy dented walls flatten.
+  remediation: Enable confidence-aware planar_restoration (max_planar_dev_frac=0.032)
+    + detail_preservation_guard (min_sharpness_retention=0.62) so real lid grooves/edges
+    survive while noisy dented walls flatten.
 - surface_type: curved_cylinder
   sample_name: jar_36
   tag: high_noise
@@ -367,5 +443,259 @@ caution_lessons:
   severity: medium
   trigger: specular_flank_pitting + button_groove_erosion_risk
   avoid_setting: isotropic_high_drift_smoothing_across_structural_grooves
-  remediation: Separate continuous structural grooves from localized pits, lock flat base Z=0, and
-    enforce detail_preservation_guard on high-confidence regions.
+  remediation: Separate continuous structural grooves from localized pits, lock flat
+    base Z=0, and enforce detail_preservation_guard on high-confidence regions.
+- surface_type: all
+  sample_name: box_67_jar_36
+  tag: misaligned_seam_artifacts
+  severity: high
+  trigger: layered_mvs_peeling_scars_with_low_confidence_coexisting_with_structural_ribs
+  avoid_setting: uniform_global_smoothing_without_artifact_vs_structural_classification
+  remediation: Classify misaligned_seam_artifacts vs structural_details first, apply
+    selective envelope pull + Taubin fairing strictly to artifact vertices while pinning
+    structural_details (preserve_weight=1.0).
+- surface_type: planar_box
+  sample_name: box_67
+  tag: pointcloud_to_mesh_spikes
+  severity: high
+  trigger: binary_normal_cutoff_at_sloped_box_rim + pc_divergent_normals(3.3%) + pc_voids(34.4%)
+  avoid_setting: hard_binary_normal_mask_and_large_unclamped_planar_pull_at_rim
+  remediation: Use smooth quadratic normal ramp + second-axis rim_guard_w + anti-spike
+    roughness guard (artifact_max_disp_frac=0.045) and pre-Poisson bilateral normal
+    unification (clean_pointcloud_anti_spike_and_voids).
+- surface_type: curved_cylinder
+  sample_name: jar_36
+  tag: self_loop_iter03_rejected
+  severity: medium
+  trigger: rollback_score_drop(89.207<=89.256)
+  avoid_setting: Iter 3 tighter nozzle concentricity & seam polish
+  remediation: Keep best profile from iter 2 (score=89.256).
+- surface_type: curved_cylinder
+  sample_name: jar_36
+  tag: self_loop_iter04_rejected
+  severity: medium
+  trigger: rollback_score_drop(88.657<=89.256)
+  avoid_setting: Iter 4 aggressive over-smoothing probe (guard test)
+  remediation: Keep best profile from iter 2 (score=89.256).
+- surface_type: curved_cylinder
+  sample_name: jar_36
+  tag: self_loop_iter07_rejected
+  severity: medium
+  trigger: rollback_score_drop(89.265<=89.506)
+  avoid_setting: Iter 7 finer seam smoothing + lower drift
+  remediation: Keep best profile from iter 6 (score=89.506).
+- surface_type: curved_cylinder
+  sample_name: jar_36
+  tag: self_loop_iter08_rejected
+  severity: medium
+  trigger: rollback_score_drop(61.729<=89.506)
+  avoid_setting: Iter 8 excessive radial displacement probe (guard test)
+  remediation: Keep best profile from iter 6 (score=89.506).
+- surface_type: curved_cylinder
+  sample_name: jar_36
+  tag: self_loop_iter09_rejected
+  severity: medium
+  trigger: rollback_score_drop(89.276<=89.506)
+  avoid_setting: Iter 9 precision polish on cylinder body & collar
+  remediation: Keep best profile from iter 6 (score=89.506).
+- surface_type: curved_cylinder
+  sample_name: jar_36
+  tag: self_loop_iter10_rejected
+  severity: medium
+  trigger: rollback_score_drop(89.284<=89.506)
+  avoid_setting: Iter 10 final converged optimal cylinder profile
+  remediation: Keep best profile from iter 6 (score=89.506).
+- surface_type: planar_box
+  sample_name: box_67
+  tag: self_loop_iter01_rejected
+  severity: medium
+  trigger: 'rollback_gate_violation: degen=3'
+  avoid_setting: Iter 1 baseline (conservative planar box)
+  remediation: Keep best profile from iter 0 (score=-1000000000.000).
+- surface_type: planar_box
+  sample_name: box_67
+  tag: self_loop_iter02_rejected
+  severity: medium
+  trigger: 'rollback_gate_violation: degen=3'
+  avoid_setting: Iter 2 increase artifact planar pull
+  remediation: Keep best profile from iter 0 (score=-1000000000.000).
+- surface_type: planar_box
+  sample_name: box_67
+  tag: self_loop_iter03_rejected
+  severity: medium
+  trigger: 'rollback_gate_violation: degen=3'
+  avoid_setting: Iter 3 balanced 5-plane restoration + Taubin
+  remediation: Keep best profile from iter 0 (score=-1000000000.000).
+- surface_type: planar_box
+  sample_name: box_67
+  tag: self_loop_iter04_rejected
+  severity: medium
+  trigger: 'rollback_gate_violation: degen=3'
+  avoid_setting: Iter 4 aggressive large-disp rim probe (guard test)
+  remediation: Keep best profile from iter 0 (score=-1000000000.000).
+- surface_type: planar_box
+  sample_name: box_67
+  tag: self_loop_iter05_rejected
+  severity: medium
+  trigger: 'rollback_gate_violation: degen=3'
+  avoid_setting: Iter 5 safe anti-spike cap + stronger seam fairing
+  remediation: Keep best profile from iter 0 (score=-1000000000.000).
+- surface_type: planar_box
+  sample_name: box_67
+  tag: self_loop_iter06_rejected
+  severity: medium
+  trigger: 'rollback_gate_violation: degen=3'
+  avoid_setting: Iter 6 refine planar interior polish
+  remediation: Keep best profile from iter 0 (score=-1000000000.000).
+- surface_type: planar_box
+  sample_name: box_67
+  tag: self_loop_iter07_rejected
+  severity: medium
+  trigger: 'rollback_gate_violation: degen=3'
+  avoid_setting: Iter 7 gentle normal ramp + higher Taubin polish
+  remediation: Keep best profile from iter 0 (score=-1000000000.000).
+- surface_type: planar_box
+  sample_name: box_67
+  tag: self_loop_iter08_rejected
+  severity: medium
+  trigger: 'rollback_gate_violation: degen=3'
+  avoid_setting: Iter 8 under-smoothed low-Taubin probe (guard test)
+  remediation: Keep best profile from iter 0 (score=-1000000000.000).
+- surface_type: planar_box
+  sample_name: box_67
+  tag: self_loop_iter09_rejected
+  severity: medium
+  trigger: 'rollback_gate_violation: degen=3'
+  avoid_setting: Iter 9 optimal planar flatness + crisp edges
+  remediation: Keep best profile from iter 0 (score=-1000000000.000).
+- surface_type: planar_box
+  sample_name: box_67
+  tag: self_loop_iter10_rejected
+  severity: medium
+  trigger: 'rollback_gate_violation: degen=3'
+  avoid_setting: Iter 10 final converged optimal planar_box profile
+  remediation: Keep best profile from iter 0 (score=-1000000000.000).
+- surface_type: all
+  sample_name: batch_audit_all
+  tag: occluded_reference_anti_pattern
+  severity: high
+  trigger: external_reference_mesh_scale_mismatch_or_high_conf_overwrite
+  avoid_setting: unweighted_global_reference_overwrite_without_icp_fitness_and_confidence_gate
+  remediation: Always treat external occluded-surface reference as lower confidence
+    than direct MVS; blend strictly where v_conf<0.45 and auto-rollback if bbox_dev>4.5%
+    or detail_guard fails.
+- surface_type: planar_box
+  sample_name: book_01
+  tag: batch_heal_rollback
+  severity: medium
+  trigger: rolled_back_to_prior(q_after=-8.46<q_before=-4.20,hard_ok=False)
+  avoid_setting: re_refining_already_converged_mesh
+  remediation: Keep existing higher-scoring mesh.
+  recorded_at: '2026-12-14T01:42:46'
+- surface_type: planar_box
+  sample_name: box_04
+  tag: blocked_insufficient_sfm_poses
+  severity: high
+  trigger: insufficient_sfm_or_missing_dense_mvs (poses=17/65 [26.2%, min=50%], sparse_pts=839,
+    fused_pts=0, max_gap=258.5deg)
+  avoid_setting: forcing_poisson_meshing_without_dense_mvs_cloud
+  remediation: Isolate clip safely; requires low-texture SfM pose recovery or re-capture
+    before MVS.
+  recorded_at: '2026-12-14T02:59:26'
+- surface_type: planar_box
+  sample_name: box_05
+  tag: blocked_insufficient_sfm_poses
+  severity: high
+  trigger: insufficient_sfm_or_missing_dense_mvs (poses=15/67 [22.4%, min=50%], sparse_pts=1560,
+    fused_pts=0, max_gap=283.6deg)
+  avoid_setting: forcing_poisson_meshing_without_dense_mvs_cloud
+  remediation: Isolate clip safely; requires low-texture SfM pose recovery or re-capture
+    before MVS.
+  recorded_at: '2026-12-14T02:59:26'
+- surface_type: planar_box
+  sample_name: box_1
+  tag: blocked_missing_raw_capture
+  severity: low
+  trigger: missing_raw_capture_frames_and_video (only meta.json present)
+  avoid_setting: running_meshing_on_empty_sample_placeholder
+  remediation: Isolate placeholder folder until video/frames are recorded.
+  recorded_at: '2026-12-14T02:59:26'
+- surface_type: planar_box
+  sample_name: book_01
+  tag: prefer_inplace_polish_over_raw_rerefine
+  severity: medium
+  trigger: wt=False,nm=0,degen=1,z_min=0.000000,guard=True
+  avoid_setting: unconditional_raw_rerefine_when_prior_mesh_scores_higher
+  remediation: Use in-place Z=0 & degen=0 polish to preserve higher-quality prior
+    mesh.
+  recorded_at: '2026-12-14T03:01:42'
+- surface_type: glossy_curved
+  sample_name: mouse_36
+  tag: over_aggressive_sor_mls_point_loss
+  severity: high
+  trigger: SOR(std_ratio=0.75..0.90) + MLS(outlier_sigma=2.5) deleted >38k valid glossy-dome
+    points leaving rectangular holes
+  avoid_setting: stat_ratio < 1.8 or mls_outlier_sigma < 3.5 on glossy_curved objects
+  remediation: Use stat_ratio=2.2 (stat_ratio_min=1.8), cluster_min_ratio=0.03, mls_outlier_sigma=4.0,
+    anti_spike_preserve_min_ratio=0.94.
+  recorded_at: '2026-12-14T09:53:45'
+- surface_type: curved_cylinder
+  sample_name: jar_36
+  tag: nozzle_collar_horizontal_pit_unrepaired
+  severity: medium
+  trigger: lateral_w=0 on |n_z|>0.85 skipped sunken ring craters around nozzle base
+    on top shoulder
+  avoid_setting: radial-only cylinder fairing without upper Z_top(r) axisymmetric
+    height leveling
+  remediation: Apply axisymmetric Z_top(r) non-increasing upper-shoulder leveling
+    in fair_axisymmetric_cylinder_and_nozzle.
+  recorded_at: '2026-12-14T09:53:45'
+error_solution_patterns:
+  interior_planar_cliffs_and_rim_spikes:
+    surface_types:
+    - planar_box
+    solution: 16-ring macro-normal + 4-wall spatial_interior_w clearance + tangential
+      in-plane relaxation + hi_vc_frac>=0.15 unobserved-side skip + artifact_max_disp_frac=0.085
+  cylinder_internal_parity_tunnels_and_center_bias:
+    surface_types:
+    - curved_cylinder
+    solution: pinhole_sealing(fill_internal_cavities=true) + multi-start bbox/median
+      36-sector circle fit + body_wall_w pit-lip unfolding + XY-tangential Taubin
+      polish
+  open3d_dummy_obj_material_remesh_block:
+    surface_types:
+    - all
+    solution: Ignore uniform single-group [0] triangle_material_ids when has_textures()==False
+      and has_triangle_uvs()==False so isotropic_remesh runs cleanly
+  flank_pitting_and_base_seam:
+    surface_types:
+    - glossy_curved
+    solution: base_lock(Z=0) + structural-groove-aware 10-ring flank_pitting_cleanup
+      + bilateral_symmetry_fairing + anisotropic_groove_smoothing
+  wheel_pinholes_vs_through_holes:
+    surface_types:
+    - matte_spoked_rim
+    solution: seal_micro_pinholes_preserve_through_holes(fill_internal_cavities=false,
+      max_pinhole_diam_frac=0.045) + preserve_holes=true + align_upright=true
+  occluded_reference_blending:
+    surface_types:
+    - all
+    solution: 'blend_occluded_reference_mesh_safely: proportion check + ICP fitness>=0.40
+      + blend ONLY v_conf<0.45 + freeze structural_details & Z=0 + rollback on bbox>4.5%'
+  jar_nozzle_collar_craters_and_rim_ledges:
+    surface_types:
+    - curved_cylinder
+    solution: Extend body_wall_w down to 1.25*flat_pin_frac + axisymmetric upper-shoulder/nozzle-top
+      Z_top(r) 75th-percentile non-increasing height profile leveling
+  box_asymmetric_occluded_wall_and_blurry_lid:
+    surface_types:
+    - planar_box
+    solution: Confidence-aware planar restoration + apply_planar_box_symmetry_support
+      (mirror clean high-conf donor >=0.62 onto low-conf/artifact opposite faces +
+      optional 6-plane envelope fallback for 248-deg gaps)
+  glossy_mouse_over_aggressive_pointcloud_clean:
+    surface_types:
+    - glossy_curved
+    solution: Raise stat_ratio=2.2 (stat_ratio_min=1.8), cluster_min_ratio=0.03, mls_outlier_sigma=4.0,
+      anti_spike_preserve_min_ratio=0.94 so glossy top domes are never punched with
+      SOR/MLS holes

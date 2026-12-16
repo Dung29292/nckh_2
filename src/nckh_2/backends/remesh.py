@@ -59,7 +59,17 @@ def isotropic_remesh(
         return o3d.geometry.TriangleMesh(mesh), RemeshStats(False, "empty_mesh", 0.0, n_v, n_v, n_t, n_t, 0.0, 0.0)
 
     has_uvs = bool(mesh.has_triangle_uvs() and len(mesh.triangle_uvs) == 3 * n_t)
-    has_mats = bool(mesh.has_triangle_material_ids() and len(mesh.triangle_material_ids) == n_t)
+    mat_arr = (
+        np.asarray(mesh.triangle_material_ids, dtype=np.int32)
+        if (mesh.has_triangle_material_ids() and len(mesh.triangle_material_ids) == n_t)
+        else np.empty(0, dtype=np.int32)
+    )
+    # Open3D assigns a dummy uniform [0, ..., 0] triangle_material_ids array when loading plain
+    # untextured .obj files; only treat material IDs as genuine when textures exist or >1 material group is used.
+    has_mats = bool(
+        len(mat_arr) == n_t
+        and (mesh.has_textures() or len(np.unique(mat_arr[mat_arr >= 0])) > 1)
+    )
     if preserve_uvs and (has_uvs or has_mats):
         reason = "skipped_to_preserve_uvs" if has_uvs else "skipped_to_preserve_materials"
         return o3d.geometry.TriangleMesh(mesh), RemeshStats(

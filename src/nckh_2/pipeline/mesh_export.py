@@ -19,6 +19,7 @@ from nckh_2.backends.colmap_io import (
 )
 from nckh_2.backends.geometry import (
     clean_mesh_topology,
+    clean_pointcloud_anti_spike_and_voids,
     export_obj,
     ground_mesh_z0,
     is_mesh_watertight,
@@ -607,16 +608,17 @@ def _establish_canonical_frame(
             cov_all = np.cov(centered, rowvar=False)
             ev_all, vec_all = np.linalg.eigh(cov_all)
             slab_ratio = float(ev_all[0]) / max(float(ev_all[1]), 1.0e-12)
-            # Only trigger for unmistakably thin flat slabs (lambda_min / lambda_mid < 0.08)
-            # whose normal already lies within 40 deg of the camera hemisphere up_hint.
-            if slab_ratio < 0.08:
+            # Level thin flat slabs (< 0.08, up to 40 deg) and low-profile flat-bottomed objects
+            # (< 0.38, e.g. computer mouse/keyboard/remote filmed handheld with 20-35 deg dome tilt).
+            if slab_ratio < 0.38:
                 slab_n = vec_all[:, 0].copy()
                 slab_n /= max(float(np.linalg.norm(slab_n)), 1.0e-12)
                 if float(np.dot(slab_n, up_hint)) < 0.0:
                     slab_n = -slab_n
-                if float(np.dot(slab_n, up_hint)) >= 0.766:
+                min_cos = 0.766 if slab_ratio < 0.08 else 0.819  # 40 deg for thin slab, 35 deg for low-profile
+                if float(np.dot(slab_n, up_hint)) >= min_cos:
                     n_z = slab_n
-                    align_src = f"{align_src} + thin-slab refine"
+                    align_src = f"{align_src} + {'thin-slab' if slab_ratio < 0.08 else 'low-profile'} refine"
 
     # Step 2: Rodrigues rotation R_gravity aligning n_z strictly to (0, 0, 1)
     if len(cams) > 0:
@@ -805,6 +807,36 @@ def _detect_genuine_through_holes(
             return False, f"solid(max_r={max_r_frac:.3f}D, area={max_a_frac:.1%})"
 
     return False, "solid(insufficient_pts)"
+
+
+def check_multiview_coverage_gate(
+    max_angular_gap_deg: float | None,
+    max_allowed_gap_deg: float = 180.0,
+) -> dict[str, Any]:
+    """Early-stage multi-view angular coverage gate.
+
+    Flags samples whose largest unobserved azimuth gap exceeds ``max_allowed_gap_deg`` (default 180 deg,
+    i.e., less than half a full orbit around the object) as ``insufficient_multiview_coverage`` so
+    downstream stages isolate them instead of hallucinating severely distorted geometry.
+    """
+    if max_angular_gap_deg is None or not np.isfinite(float(max_angular_gap_deg)):
+        return {
+            "status": "not_evaluated",
+            "passed": True,
+            "isolated": False,
+            "max_angular_gap_deg": None,
+            "max_allowed_gap_deg": float(max_allowed_gap_deg),
+        }
+    gap = float(np.clip(max_angular_gap_deg, 0.0, 360.0))
+    passed = gap <= float(max_allowed_gap_deg)
+    return {
+        "status": "passed" if passed else "insufficient_multiview_coverage",
+        "passed": passed,
+        "isolated": not passed,
+        "max_angular_gap_deg": round(gap, 2),
+        "max_allowed_gap_deg": float(max_allowed_gap_deg),
+        "reason": "" if passed else f"largest_unobserved_azimuth_gap_{gap:.1f}deg_exceeds_{float(max_allowed_gap_deg):.1f}deg",
+    }
 
 
 def _reconstruct_poisson(
@@ -1899,10 +1931,43 @@ def _filter_pre_poisson_stray_outliers(
             keep_idx = keep_idx[sel]
             cur = cur.select_by_index(sel)
 
+    # 5. Optional outer-silhouette protrusion/nub trim before Poisson (removes protruding extra lumps/ears
+    #    on the XY silhouette before meshing so downstream smoothing never blurs them into real details).
+    n_sil = 0
+    if bool(e.get("pre_poisson_silhouette_trim_enable", False)) and len(cur.points) >= 500:
+        from scipy import ndimage as _ndi
+        c_pts = np.asarray(cur.points, dtype=np.float64)
+        x_lo, x_hi = float(c_pts[:, 0].min()), float(c_pts[:, 0].max())
+        x_span = max(x_hi - x_lo, 1.0e-6)
+        n_xb = 28
+        xb = np.clip(((c_pts[:, 0] - x_lo) / x_span * (n_xb - 1)).astype(np.int32), 0, n_xb - 1)
+        y_hi_p = np.full(n_xb, np.nan, dtype=np.float64)
+        y_lo_p = np.full(n_xb, np.nan, dtype=np.float64)
+        for b in range(n_xb):
+            mb = xb == b
+            if int(np.sum(mb)) >= 30:
+                y_hi_p[b] = float(np.percentile(c_pts[mb, 1], 97.5))
+                y_lo_p[b] = float(np.percentile(c_pts[mb, 1], 2.5))
+        val_x = np.isfinite(y_hi_p) & np.isfinite(y_lo_p)
+        if int(np.sum(val_x)) >= 6:
+            xg = np.arange(n_xb, dtype=np.float64)
+            y_hi_s = _ndi.median_filter(np.interp(xg, xg[val_x], y_hi_p[val_x]), size=5, mode="nearest")
+            y_lo_s = _ndi.median_filter(np.interp(xg, xg[val_x], y_lo_p[val_x]), size=5, mode="nearest")
+            xf = np.clip((c_pts[:, 0] - x_lo) / x_span * (n_xb - 1), 0.0, float(n_xb - 1))
+            y_hi_v = np.interp(xf, xg, y_hi_s)
+            y_lo_v = np.interp(xf, xg, y_lo_s)
+            sil_margin = float(e.get("pre_poisson_silhouette_margin_frac", 0.018)) * diag
+            out_nub = (c_pts[:, 1] > y_hi_v + sil_margin) | (c_pts[:, 1] < y_lo_v - sil_margin)
+            if np.any(out_nub) and int(np.sum(~out_nub)) >= int(0.95 * len(c_pts)):
+                n_sil = int(np.sum(out_nub))
+                sel = np.nonzero(~out_nub)[0]
+                keep_idx = keep_idx[sel]
+                cur = cur.select_by_index(sel)
+
     n_removed = n_start - len(cur.points)
     if n_removed > 0:
         print(
-            f"  Pre-Poisson stray filter (sor=-{n_sor:,}, ror=-{n_ror:,}, dbscan=-{n_db:,}, spike=-{n_spk:,}): "
+            f"  Pre-Poisson stray filter (sor=-{n_sor:,}, ror=-{n_ror:,}, dbscan=-{n_db:,}, spike=-{n_spk:,}, sil=-{n_sil:,}): "
             f"{n_start:,} -> {len(cur.points):,} pts (-{n_removed:,} stray/nub pts)"
         )
     out_conf = point_conf[keep_idx] if (point_conf is not None and len(point_conf) == n_start) else point_conf
@@ -1966,9 +2031,17 @@ def _rectify_pre_poisson_normals(
         r_dot = np.einsum("ij,ij->i", nrms, v_out_u)
         nbr_mean = nrms[nbr_i].mean(axis=1)
         nbr_coherence = np.linalg.norm(nbr_mean, axis=1)
-        # Flip strongly inward flank pockets where local normals are inconsistent or on outer flank
+        # Flip strongly inward flank pockets AND coherent inverted endcaps on solid shells
+        # (a solid convex/dome endcap pointing strictly inward toward the medial axis causes
+        # Screened Poisson to carve a deep concave cavity right into the nose/tail).
         r_p80 = float(np.percentile(v_out_len[:, 0], 80.0))
-        inward_bad = (r_dot < -0.25) & ((nbr_coherence < 0.85) | (v_out_len[:, 0] >= r_p80))
+        z_p10 = float(np.percentile(pts[:, 2], 10.0))
+        inv_endcap = (pts[:, 2] >= z_p10) & (
+            ((pts[:, 0] >= x_hi - 0.18 * x_span) & (nrms[:, 0] < -0.15))
+            | ((pts[:, 0] <= x_lo + 0.18 * x_span) & (nrms[:, 0] > 0.15))
+            | (r_dot < -0.38)
+        )
+        inward_bad = ((r_dot < -0.25) & ((nbr_coherence < 0.85) | (v_out_len[:, 0] >= r_p80))) | inv_endcap
         n_inward = int(np.sum(inward_bad))
         if n_inward > 0:
             nrms[inward_bad] = -nrms[inward_bad]
@@ -2021,11 +2094,26 @@ def _inject_solid_base_boundary_condition(
 
     grid_res = int(e.get("solid_base_footprint_res", 160))
     step = max((xmax - xmin) / float(grid_res), (ymax - ymin) / float(grid_res), 1.0e-5)
-    z_min_obs = float(pts[:, 2].min())
-    z_span_obs = max(float(pts[:, 2].max()) - z_min_obs, 1.0e-6)
-    # Place z_base strictly below the lowest observed surface (e.g. a recessed book spine)
-    # so the observed top surface (+Z) can NEVER dip below the flat bottom BC (-Z) and punch a pinhole.
-    z_base = z_min_obs - max(0.015 * z_span_obs, step)
+    z_min_raw = float(pts[:, 2].min())
+    z_span_obs = max(float(pts[:, 2].max()) - z_min_raw, 1.0e-6)
+    z_base_pct = float(e.get("solid_base_z_percentile", 0.0))
+    if z_base_pct > 0.0:
+        # Close right at the real underside contact rim (e.g. P2) and drop stray low floaters
+        # below the contact plane so low-belly objects (e.g. mouse) never extrude a thick pedestal.
+        z_contact = float(np.percentile(pts[:, 2], z_base_pct))
+        keep_above = pts[:, 2] >= (z_contact - 0.008 * z_span_obs)
+        if int(np.sum(keep_above)) >= int(0.90 * len(pts)):
+            pts = pts[keep_above]
+            nrms = nrms[keep_above]
+            if cols is not None:
+                cols = cols[keep_above]
+        z_min_obs = z_contact
+        z_base = z_contact - max(0.006 * z_span_obs, 0.5 * step)
+    else:
+        z_min_obs = z_min_raw
+        # Place z_base strictly below the lowest observed surface (e.g. a recessed book spine)
+        # so the observed top surface (+Z) can NEVER dip below the flat bottom BC (-Z) and punch a pinhole.
+        z_base = z_min_obs - max(0.015 * z_span_obs, step)
     gx = np.arange(xmin, xmax + 0.5 * step, step)
     gy = np.arange(ymin, ymax + 0.5 * step, step)
     nx, ny = len(gx), len(gy)
@@ -2062,9 +2150,10 @@ def _inject_solid_base_boundary_condition(
     perim = occ & (~occ_in)
     sm_occ = gaussian_filter(occ.astype(np.float64), sigma=3.5)
     grad_x, grad_y = np.gradient(sm_occ)
-    # Cap skirt height at 60% of object height so genuine hovering lower walls bridge cleanly
-    # while high overhanging lid lips/handles never drop corrugated vertical curtains.
-    z_skirt_max = z_min_obs + 0.60 * z_span_obs
+    # Cap skirt height from config (default 60% H for tall boxes/jars; <= 14% H for low-belly curved objects
+    # like a mouse so the underside never extrudes a thick vertical pedestal block).
+    max_skirt_frac = float(np.clip(e.get("solid_base_max_skirt_frac", 0.60), 0.02, 0.75))
+    z_skirt_max = z_min_obs + max_skirt_frac * z_span_obs
 
     skirt_p_list: list[np.ndarray] = []
     skirt_n_list: list[np.ndarray] = []
@@ -2912,8 +3001,12 @@ def run(
             import json
             pdiag = json.loads(pose_diag_path.read_text(encoding="utf-8"))
             if int(pdiag.get("fusion_min_num_pixels_used", 3)) <= 2:
-                e_clean["stat_ratio"] = min(float(e.get("stat_ratio", 0.9)), 0.75)
-                print("  [Step 4] Detected 2-view MVS fusion -> tightening SOR std_ratio to suppress 2-view floaters")
+                sr_floor = float(e.get("stat_ratio_min", 0.75))
+                e_clean["stat_ratio"] = max(sr_floor, min(float(e.get("stat_ratio", 0.9)), max(sr_floor, 0.75)))
+                print(
+                    f"  [Step 4] Detected 2-view MVS fusion -> SOR std_ratio={e_clean['stat_ratio']:.2f} "
+                    f"(floor={sr_floor:.2f} to preserve glossy/low-texture surfaces)"
+                )
         except Exception:
             pass
 
@@ -2946,6 +3039,20 @@ def run(
     pose_traj = analyze_spherical_trajectory(pose_records) if len(pose_records) >= 3 else None
     cam_up_axis = estimate_elevation_invariant_up(pose_records, target=pc_center) if pose_records else None
     theta_cov_deg = float(pose_traj.theta_cov_deg) if pose_traj is not None else None
+    max_gap_deg = (360.0 - theta_cov_deg) if theta_cov_deg is not None else None
+    cov_gate = check_multiview_coverage_gate(
+        max_gap_deg,
+        max_allowed_gap_deg=float(e.get("max_allowed_angular_gap_deg", 180.0)),
+    )
+    if not cov_gate["passed"]:
+        print(
+            f"  [Coverage Gate WARNING] {sample_name}: status={cov_gate['status']} "
+            f"(max_angular_gap={cov_gate['max_angular_gap_deg']:.1f} deg > {cov_gate['max_allowed_gap_deg']:.1f} deg)"
+        )
+        if bool(e.get("abort_on_insufficient_coverage", False)):
+            raise RuntimeError(
+                f"Isolated sample '{sample_name}': {cov_gate['status']} ({cov_gate['reason']})"
+            )
     adapt_alpha = float(cfg.get("adaptive", {}).get("alpha", 0.01))
     print(f"[Step 4] Cameras: {len(cam_centers)}")
     print("[Step 4] Support-plane check (RANSAC)...")
@@ -3025,6 +3132,27 @@ def run(
 
     # 3c. Strip stray floating specks, orphaned nubs & sharp protruding spikes right before Poisson
     pc, point_conf = _filter_pre_poisson_stray_outliers(pc, diag, e, point_conf=point_conf)
+    if bool(e.get("anti_spike_clean_enable", True)) and len(pc.points) >= 120:
+        pts_prev = np.asarray(pc.points, dtype=np.float64)
+        pc_as, as_stats = clean_pointcloud_anti_spike_and_voids(
+            pc,
+            sor_nb=int(e.get("pre_poisson_sor_nb", 24)),
+            sor_std_ratio=float(e.get("pre_poisson_sor_std_ratio", 2.6)),
+            normal_k=int(e.get("normal_smooth_k", 20)),
+            max_normal_div_deg=float(e.get("pre_poisson_normal_consistency_deg", 55.0)),
+            smooth_normal_iters=2,
+            preserve_min_ratio=float(e.get("anti_spike_preserve_min_ratio", 0.85)),
+        )
+        if as_stats.get("applied", False) and len(pc_as.points) >= 100:
+            if point_conf is not None and len(point_conf) == len(pts_prev) and len(pc_as.points) != len(pts_prev):
+                _, nn_i = nn_query(pts_prev, np.asarray(pc_as.points, dtype=np.float64))
+                point_conf = point_conf[nn_i]
+            pc = pc_as
+            print(
+                f"  Pre-Poisson anti-spike & normal guard: {as_stats.get('points_before'):,} -> "
+                f"{as_stats.get('points_after'):,} pts (bad_normals {as_stats.get('bad_normal_gt_thr_before_pct')}% -> "
+                f"{as_stats.get('bad_normal_gt_thr_after_pct')}%)"
+            )
 
     o3d.io.write_point_cloud(str(clean_ply), pc)
     o3d.io.write_point_cloud(str(aligned_ply), pc)

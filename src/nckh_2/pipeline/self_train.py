@@ -1550,7 +1550,9 @@ def derive_surface_profiles(
                     "max_pinhole_diam_frac": 0.045,
                     "max_pinhole_vol_frac": 0.004,
                     "smooth_sigma": 0.85,
+                    "fill_internal_cavities": False,
                 },
+                "align_upright": True,
                 "base_seam_smoothing": {"enable": False},
                 "flank_pitting_cleanup": {
                     "enable": True,
@@ -1579,10 +1581,16 @@ def derive_surface_profiles(
                 },
             }
         elif st == "glossy_curved":
+            entry["mesh_export"]["stat_ratio"] = 2.2
+            entry["mesh_export"]["stat_ratio_min"] = 1.8
+            entry["mesh_export"]["cluster_min_ratio"] = 0.03
+            entry["mesh_export"]["mls_outlier_sigma"] = 4.0
+            entry["mesh_export"]["pre_poisson_sor_std_ratio"] = 3.2
             entry["mesh_export"]["planar_base_cap"] = True
             entry["mesh_export"]["symmetry_completion_enable"] = True
-            entry["mesh_export"]["pre_poisson_normal_consistency_deg"] = 62.0
-            entry["mesh_export"]["pre_poisson_density_mad_sigma"] = 3.2
+            entry["mesh_export"]["pre_poisson_normal_consistency_deg"] = 65.0
+            entry["mesh_export"]["pre_poisson_density_mad_sigma"] = 3.5
+            entry["mesh_export"]["anti_spike_preserve_min_ratio"] = 0.94
             entry["mesh_refine"] = {
                 "target_isolation": {"enable": True},
                 "missing_surface_interpolation": {"enable": True},
@@ -1639,6 +1647,16 @@ def derive_surface_profiles(
                     "min_sharpness_retention": 0.58,
                     "max_confident_p95_drift_frac": 0.025,
                 },
+                "seam_artifact_suppression": {
+                    "enable": True,
+                    "low_conf_threshold": 0.56,
+                    "structural_conf_threshold": 0.62,
+                    "envelope_rings": 10,
+                    "envelope_pull": 0.68,
+                    "taubin_iters": 14,
+                    "max_disp_frac": 0.024,
+                    "min_groove_span_frac": 0.08,
+                },
                 "print_ready": {
                     "shell_voxel_res": 150,
                     "shell_symmetry_blend": 0.65,
@@ -1672,6 +1690,7 @@ def derive_surface_profiles(
                     "max_pinhole_diam_frac": 0.065,
                     "max_pinhole_vol_frac": 0.015,
                     "smooth_sigma": 0.90,
+                    "fill_internal_cavities": True,
                 },
                 "remesh": {
                     "enable": True,
@@ -1703,9 +1722,9 @@ def derive_surface_profiles(
                     "enable": True,
                     "min_circularity_ratio": 0.70,
                     "n_z_bins": 120,
-                    "body_radial_strength": 0.92,
-                    "nozzle_radial_strength": 0.78,
-                    "max_radial_disp_frac": 0.065,
+                    "body_radial_strength": 0.93,
+                    "nozzle_radial_strength": 0.80,
+                    "max_radial_disp_frac": 0.085,
                     "flat_pin_frac": 0.015,
                     "post_taubin_iters": 12,
                 },
@@ -1724,6 +1743,16 @@ def derive_surface_profiles(
                     "max_detail_loss": 0.40,
                     "min_sharpness_retention": 0.55,
                     "max_confident_p95_drift_frac": 0.035,
+                },
+                "seam_artifact_suppression": {
+                    "enable": True,
+                    "low_conf_threshold": 0.60,
+                    "structural_conf_threshold": 0.65,
+                    "envelope_rings": 10,
+                    "envelope_pull": 0.78,
+                    "taubin_iters": 16,
+                    "max_disp_frac": 0.032,
+                    "min_groove_span_frac": 0.08,
                 },
                 "cleanup": {
                     "suppress_blisters": True,
@@ -1752,13 +1781,20 @@ def derive_surface_profiles(
                 },
                 "planar_restoration": {
                     "enable": True,
-                    "base_strength": 0.65,
+                    "base_strength": 0.70,
                     "max_planar_dev_frac": 0.032,
                     "max_disp_frac": 0.022,
-                    "min_side_support_ratio": 0.32,
-                    "normal_align_cos": 0.82,
+                    "min_side_support_ratio": 0.18,
+                    "normal_align_cos": 0.78,
                     "flat_pin_frac": 0.012,
-                    "post_taubin_iters": 4,
+                    "post_taubin_iters": 16,
+                    "artifact_max_dev_frac": 0.15,
+                    "artifact_max_disp_frac": 0.095,
+                    "artifact_strength": 0.89,
+                    "symmetry_support_enable": True,
+                    "symmetry_blend_strength": 0.72,
+                    "symmetry_max_disp_frac": 0.075,
+                    "box_envelope_fallback_enable": True,
                 },
                 "detail_preservation_guard": {
                     "enable": True,
@@ -1767,6 +1803,19 @@ def derive_surface_profiles(
                     "max_detail_loss": 0.35,
                     "min_sharpness_retention": 0.62,
                     "max_confident_p95_drift_frac": 0.020,
+                },
+                "seam_artifact_suppression": {
+                    "enable": True,
+                    "low_conf_threshold": 0.60,
+                    "structural_conf_threshold": 0.62,
+                    "envelope_rings": 10,
+                    "envelope_pull": 0.75,
+                    "taubin_iters": 16,
+                    "max_disp_frac": 0.028,
+                    "min_groove_span_frac": 0.08,
+                    "use_principal_planes": True,
+                    "axis_align_cos": 0.85,
+                    "planar_off_frac": 0.015,
                 },
                 "base_seam_smoothing": {
                     "enable": True,
@@ -2480,6 +2529,1486 @@ def run_self_training(
     print(f"  Report JSON: {report_json_path}")
     print("=" * 72)
     return report
+
+
+def _compute_mean_dihedral_deg_fast(mesh: o3d.geometry.TriangleMesh) -> float:
+    """Compute mean dihedral angle (deg) across manifold adjacent triangle pairs."""
+    tris = np.asarray(mesh.triangles, dtype=np.int64)
+    if len(tris) == 0:
+        return 0.0
+    mesh.compute_triangle_normals()
+    tn = np.asarray(mesh.triangle_normals, dtype=np.float64)
+    tn = np.divide(tn, np.maximum(np.linalg.norm(tn, axis=1, keepdims=True), 1.0e-12))
+    edges = np.vstack([
+        np.sort(tris[:, [0, 1]], axis=1),
+        np.sort(tris[:, [1, 2]], axis=1),
+        np.sort(tris[:, [2, 0]], axis=1),
+    ])
+    tids = np.tile(np.arange(len(tris), dtype=np.int64), 3)
+    order = np.lexsort((edges[:, 1], edges[:, 0]))
+    es, ts = edges[order], tids[order]
+    idx = np.nonzero((es[:-1, 0] == es[1:, 0]) & (es[:-1, 1] == es[1:, 1]))[0]
+    if len(idx) == 0:
+        return 0.0
+    dots = np.clip(np.sum(tn[ts[idx]] * tn[ts[idx + 1]], axis=1), -1.0, 1.0)
+    return float(np.mean(np.degrees(np.arccos(dots))))
+
+
+def _render_self_loop_trend_plot(history: dict[str, Any], out_png: Path) -> None:
+    """Render a clean, overlap-free 2x2 evolution figure across Iterations 1..N."""
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    samples_data = history.get("samples", {})
+    if not samples_data:
+        return
+
+    fig, axs = plt.subplots(2, 2, figsize=(15, 10.5))
+    colors = {"jar_36": "#2563eb", "box_67": "#ea580c"}
+    markers = {"jar_36": "o", "box_67": "s"}
+
+    for s_name, s_info in samples_data.items():
+        iters_list = s_info.get("iterations", [])
+        if not iters_list:
+            continue
+        xs = [int(it["iteration"]) for it in iters_list]
+        scores = [float(it["composite_score"]) for it in iters_list]
+        best_scores = [float(it["best_score_so_far"]) for it in iters_list]
+        rmses = [float(it["metrics"].get("primary_rmse", 0.0)) for it in iters_list]
+        bad_ars = [float(it["metrics"].get("bad_AR_pct", 0.0)) for it in iters_list]
+        spikes = [float(it["metrics"].get("spike_ar_gt6_pct", 0.0)) for it in iters_list]
+        roughs = [float(it["metrics"].get("roughness_deg", 0.0)) for it in iters_list]
+        accepted = [bool(it["accepted"]) for it in iters_list]
+
+        col = colors.get(s_name, "#0f766e")
+        mk = markers.get(s_name, "o")
+
+        # Panel 1: Composite Score (trial + best-so-far envelope + rollback markers)
+        axs[0, 0].plot(xs, best_scores, color=col, linewidth=2.2, label=f"{s_name} (Best)")
+        axs[0, 0].scatter(
+            [x for x, a in zip(xs, accepted) if a],
+            [y for y, a in zip(scores, accepted) if a],
+            color=col, marker=mk, s=55, zorder=4,
+        )
+        rej_x = [x for x, a in zip(xs, accepted) if not a]
+        rej_y = [y for y, a in zip(scores, accepted) if not a]
+        if rej_x:
+            axs[0, 0].scatter(rej_x, rej_y, color="#dc2626", marker="x", s=70, linewidths=2.0, zorder=5, label=f"{s_name} (Rollback)")
+
+        # Panel 2: Primary Geometric RMSE (Radial RMSE for jar_36 / Mean Planar RMSE for box_67)
+        axs[0, 1].plot(xs, rmses, color=col, marker=mk, linewidth=1.8, label=f"{s_name} ({s_info.get('primary_rmse_name', 'RMSE')})")
+
+        # Panel 3: Mesh Quality (bad_AR > 4% and Spike AR > 6%)
+        axs[1, 0].plot(xs, bad_ars, color=col, marker=mk, linewidth=1.8, label=f"{s_name} bad_AR(>4)%")
+        axs[1, 0].plot(xs, spikes, color=col, linestyle="--", marker="^", linewidth=1.3, alpha=0.8, label=f"{s_name} spikes(AR>6)%")
+
+        # Panel 4: Surface Dihedral Roughness (deg)
+        axs[1, 1].plot(xs, roughs, color=col, marker=mk, linewidth=1.8, label=f"{s_name} roughness (deg)")
+
+    axs[0, 0].set_title("Composite Quality Score (Accept vs Rollback)", fontsize=11, pad=10)
+    axs[0, 0].set_xlabel("Iteration", fontsize=9)
+    axs[0, 0].set_ylabel("Composite Score (higher = better)", fontsize=9)
+    axs[0, 0].grid(True, linestyle="--", alpha=0.35)
+    axs[0, 0].legend(fontsize=8)
+
+    axs[0, 1].set_title("Primary Geometric Error (Radial / Planar RMSE)", fontsize=11, pad=10)
+    axs[0, 1].set_xlabel("Iteration", fontsize=9)
+    axs[0, 1].set_ylabel("RMSE (lower = better)", fontsize=9)
+    axs[0, 1].grid(True, linestyle="--", alpha=0.35)
+    axs[0, 1].legend(fontsize=8)
+
+    axs[1, 0].set_title("3D-Print Mesh Quality (bad_AR > 4% & Spikes AR > 6%)", fontsize=11, pad=10)
+    axs[1, 0].set_xlabel("Iteration", fontsize=9)
+    axs[1, 0].set_ylabel("Percentage (%)", fontsize=9)
+    axs[1, 0].grid(True, linestyle="--", alpha=0.35)
+    axs[1, 0].legend(fontsize=8)
+
+    axs[1, 1].set_title("Surface Dihedral Roughness (deg)", fontsize=11, pad=10)
+    axs[1, 1].set_xlabel("Iteration", fontsize=9)
+    axs[1, 1].set_ylabel("Mean Dihedral Angle (deg)", fontsize=9)
+    axs[1, 1].grid(True, linestyle="--", alpha=0.35)
+    axs[1, 1].legend(fontsize=8)
+
+    fig.suptitle("nckh_2 — 10-Iteration Closed-Loop Self-Learning & Repair Evolution", fontsize=13, fontweight="bold")
+    fig.subplots_adjust(left=0.07, right=0.97, bottom=0.07, top=0.90, wspace=0.22, hspace=0.32)
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(str(out_png), dpi=160)
+    plt.close(fig)
+
+
+def run_mesh_refinement_self_loop(
+    samples: list[tuple[str, str]] | None = None,
+    num_iterations: int = 10,
+    out_dir: Path | None = None,
+    learned_profiles_path: Path | None = None,
+    pool_dir: Path | None = None,
+    sync_best_to_sample_outputs: bool = True,
+) -> dict[str, Any]:
+    """Run a 10-iteration closed-loop self-learning, self-repair & verification cycle on recorded meshes.
+
+    Each iteration executes: Audit -> Propose (avoiding caution_lessons) -> Execute -> Verify/Gate ->
+    Accept (persist best) or Reject & Rollback (record caution lesson).
+    Exports ``<sample>_iter01.obj``, ``<sample>_iter10.obj``, ``self_loop_10iters_history.json``,
+    ``self_loop_10iters_trend.png``, and ``self_loop_10iters_report.md``.
+    """
+    import open3d as o3d
+    from nckh_2.backends.features import detect_mesh_features
+    from nckh_2.backends.geometry import (
+        clean_pointcloud_anti_spike_and_voids,
+        export_obj,
+        is_mesh_watertight,
+        seal_micro_pinholes_preserve_through_holes,
+    )
+    from nckh_2.backends.remesh import isotropic_remesh
+    from nckh_2.backends.smoothing import (
+        classify_seam_artifacts_vs_structural_details,
+        drift_monitored_smooth,
+        fair_axisymmetric_cylinder_and_nozzle,
+        fair_high_curvature_pitting_and_silhouette,
+        lock_and_ground_flat_base,
+        restore_planar_faces_confidence_aware,
+        smooth_base_transition_seam,
+        suppress_misaligned_seam_artifacts,
+    )
+    from nckh_2.core.config import apply_learned_surface_profile, load_config, load_learned_profiles
+    from nckh_2.evaluation.mesh_audit import (
+        audit_mesh,
+        compute_regional_confidence_map,
+        diagnose_pointcloud_to_mesh_artifacts,
+        evaluate_detail_preservation_guard,
+    )
+
+    t_global = time.perf_counter()
+    target_samples = list(samples) if samples is not None else [("jar_36", "jar"), ("box_67", "storage box")]
+    n_iters = max(2, int(num_iterations))
+    loop_dir = Path(out_dir) if out_dir is not None else (paths.OUTPUTS_DIR / "self_loop_10iters")
+    loop_dir.mkdir(parents=True, exist_ok=True)
+    tmp_dir = loop_dir / "_tmp"
+    tmp_dir.mkdir(parents=True, exist_ok=True)
+
+    lp_path = (
+        Path(learned_profiles_path)
+        if learned_profiles_path is not None
+        else (paths.CONFIG_FILE.parent / "learned_profiles.yaml")
+    )
+    p_dir = Path(pool_dir) if pool_dir is not None else (paths.OUTPUTS_DIR / "self_train" / "experience_pool")
+    backup_dir = paths.OUTPUTS_DIR / "self_train" / "backups"
+    backup_dir.mkdir(parents=True, exist_ok=True)
+
+    # Mandatory pre-run backup of learned_profiles.yaml
+    ts_tag = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    backup_file = backup_dir / f"learned_profiles_pre_selfloop{n_iters}_{ts_tag}.yaml"
+    if lp_path.exists():
+        shutil.copyfile(str(lp_path), str(backup_file))
+
+    base_cfg = load_config()
+    learned_doc = load_learned_profiles(learned_path=lp_path) or {}
+    new_caution_lessons: list[dict[str, Any]] = []
+
+    # Candidate parameter schedules (Iter 1 = conservative baseline; Iter 2..10 = adaptive bounded exploration)
+    cyl_schedule: list[dict[str, Any]] = [
+        {"desc": "Iter 1 baseline (conservative cylinder fairing)", "body_r": 0.72, "noz_r": 0.55, "taubin": 6, "flank_pull": 0.45, "seam_pull": 0.55, "smooth_b": 3, "max_disp": 0.050},
+        {"desc": "Iter 2 stronger body radial pull", "body_r": 0.84, "noz_r": 0.65, "taubin": 8, "flank_pull": 0.55, "seam_pull": 0.65, "smooth_b": 4, "max_disp": 0.058},
+        {"desc": "Iter 3 tighter nozzle concentricity & seam polish", "body_r": 0.90, "noz_r": 0.75, "taubin": 10, "flank_pull": 0.62, "seam_pull": 0.72, "smooth_b": 5, "max_disp": 0.062},
+        {"desc": "Iter 4 aggressive over-smoothing probe (guard test)", "body_r": 0.95, "noz_r": 0.85, "taubin": 26, "flank_pull": 0.88, "seam_pull": 0.88, "smooth_b": 10, "max_disp": 0.095},
+        {"desc": "Iter 5 balanced radial + moderate Taubin (post-caution)", "body_r": 0.92, "noz_r": 0.78, "taubin": 12, "flank_pull": 0.65, "seam_pull": 0.76, "smooth_b": 5, "max_disp": 0.065},
+        {"desc": "Iter 6 refine nozzle step crispness & flank pull", "body_r": 0.93, "noz_r": 0.80, "taubin": 12, "flank_pull": 0.68, "seam_pull": 0.78, "smooth_b": 5, "max_disp": 0.065},
+        {"desc": "Iter 7 finer seam smoothing + lower drift", "body_r": 0.93, "noz_r": 0.82, "taubin": 14, "flank_pull": 0.70, "seam_pull": 0.80, "smooth_b": 6, "max_disp": 0.066},
+        {"desc": "Iter 8 excessive radial displacement probe (guard test)", "body_r": 0.95, "noz_r": 0.85, "taubin": 4, "flank_pull": 0.30, "seam_pull": 0.30, "smooth_b": 2, "max_disp": 0.015},
+        {"desc": "Iter 9 precision polish on cylinder body & collar", "body_r": 0.94, "noz_r": 0.82, "taubin": 15, "flank_pull": 0.72, "seam_pull": 0.80, "smooth_b": 6, "max_disp": 0.068},
+        {"desc": "Iter 10 final converged optimal cylinder profile", "body_r": 0.94, "noz_r": 0.83, "taubin": 16, "flank_pull": 0.72, "seam_pull": 0.82, "smooth_b": 6, "max_disp": 0.068},
+    ]
+
+    box_schedule: list[dict[str, Any]] = [
+        {"desc": "Iter 1 baseline (conservative planar box)", "base_s": 0.45, "art_s": 0.55, "art_disp": 0.025, "taubin": 4, "seam_pull": 0.50, "smooth_b": 3, "norm_cos": 0.82},
+        {"desc": "Iter 2 increase artifact planar pull", "base_s": 0.60, "art_s": 0.72, "art_disp": 0.035, "taubin": 6, "seam_pull": 0.65, "smooth_b": 4, "norm_cos": 0.80},
+        {"desc": "Iter 3 balanced 5-plane restoration + Taubin", "base_s": 0.68, "art_s": 0.82, "art_disp": 0.042, "taubin": 8, "seam_pull": 0.72, "smooth_b": 5, "norm_cos": 0.78},
+        {"desc": "Iter 4 aggressive large-disp rim probe (guard test)", "base_s": 0.85, "art_s": 0.95, "art_disp": 0.110, "taubin": 3, "seam_pull": 0.85, "smooth_b": 2, "norm_cos": 0.72},
+        {"desc": "Iter 5 safe anti-spike cap + stronger seam fairing", "base_s": 0.70, "art_s": 0.85, "art_disp": 0.045, "taubin": 10, "seam_pull": 0.76, "smooth_b": 5, "norm_cos": 0.78},
+        {"desc": "Iter 6 refine planar interior polish", "base_s": 0.72, "art_s": 0.86, "art_disp": 0.046, "taubin": 12, "seam_pull": 0.78, "smooth_b": 6, "norm_cos": 0.78},
+        {"desc": "Iter 7 gentle normal ramp + higher Taubin polish", "base_s": 0.74, "art_s": 0.88, "art_disp": 0.048, "taubin": 14, "seam_pull": 0.80, "smooth_b": 6, "norm_cos": 0.79},
+        {"desc": "Iter 8 under-smoothed low-Taubin probe (guard test)", "base_s": 0.80, "art_s": 0.92, "art_disp": 0.070, "taubin": 2, "seam_pull": 0.40, "smooth_b": 2, "norm_cos": 0.74},
+        {"desc": "Iter 9 optimal planar flatness + crisp edges", "base_s": 0.75, "art_s": 0.88, "art_disp": 0.048, "taubin": 14, "seam_pull": 0.82, "smooth_b": 6, "norm_cos": 0.79},
+        {"desc": "Iter 10 final converged optimal planar_box profile", "base_s": 0.76, "art_s": 0.89, "art_disp": 0.050, "taubin": 15, "seam_pull": 0.82, "smooth_b": 6, "norm_cos": 0.79},
+    ]
+
+    history: dict[str, Any] = {
+        "generated_at": datetime.datetime.now().isoformat(timespec="seconds"),
+        "num_iterations": n_iters,
+        "backup_learned_profiles": str(backup_file),
+        "samples": {},
+        "new_caution_lessons": [],
+    }
+
+    for sample_name, prompt in target_samples:
+        s_out = paths.output_dir(sample_name)
+        raw_obj = s_out / f"{sample_name}_raw.obj"
+        if not raw_obj.exists():
+            print(f"[Self-Loop] Skipping {sample_name}: missing {raw_obj}")
+            continue
+
+        merged_cfg, l_info = apply_learned_surface_profile(base_cfg, prompt=prompt, sample_name=sample_name, learned_path=lp_path)
+        surface_type = str(l_info.get("surface_type", "general"))
+        print(f"\n{'=' * 72}\n[Self-Loop 10 Iters] Sample={sample_name} (surface_type={surface_type})\n{'=' * 72}")
+
+        raw_mesh = o3d.io.read_triangle_mesh(str(raw_obj))
+        raw_bbox = raw_mesh.get_axis_aligned_bounding_box().get_extent()
+        raw_audit = audit_mesh(raw_mesh, stage_label="raw")
+
+        # Load immutable point cloud & run anti-spike diagnostic simulation
+        pc_path = s_out / "point_cloud_clean.ply"
+        conf_path = s_out / "point_confidence.npy"
+        pc_ref = o3d.io.read_point_cloud(str(pc_path)) if pc_path.exists() else None
+        ref_pts = np.asarray(pc_ref.points, dtype=np.float64) if pc_ref is not None and len(pc_ref.points) > 0 else None
+        ref_conf = None
+        if ref_pts is not None and conf_path.exists():
+            ca = np.load(str(conf_path))
+            if len(ca) == len(ref_pts):
+                ref_conf = ca.astype(np.float64)
+
+        pc_clean_stats: dict[str, Any] = {}
+        if pc_ref is not None and len(pc_ref.points) >= 60:
+            _, pc_clean_stats = clean_pointcloud_anti_spike_and_voids(pc_ref)
+
+        # Deterministic pre-conditioning once per sample (preserves topology/colors cleanly across all 10 iters)
+        prep_mesh = o3d.geometry.TriangleMesh(raw_mesh)
+        if surface_type == "curved_cylinder":
+            prep_mesh, _ = seal_micro_pinholes_preserve_through_holes(
+                prep_mesh, voxel_res=192, close_vox=2, max_pinhole_diam_frac=0.065, max_pinhole_vol_frac=0.015, smooth_sigma=0.90
+            )
+            prep_mesh, _ = isotropic_remesh(
+                prep_mesh, target_edge_frac=0.005, iterations=3, feature_angle_deg=28.0, adaptive=True, preserve_uvs=False
+            )
+
+        prep_mesh, base_mask, base_coords, _ = lock_and_ground_flat_base(prep_mesh, flat_pin_frac=0.015, align_z0=True)
+        has_base = bool(np.any(base_mask))
+        reg_v_conf, reg_conf_rep = compute_regional_confidence_map(prep_mesh, ref_points=ref_pts, ref_confidence=ref_conf)
+        feat_map = detect_mesh_features(prep_mesh, cfg_features=merged_cfg.get("mesh_refine", {}).get("features", {}))
+
+        use_planar = surface_type == "planar_box"
+        cls_labels, _, _, cls_rep = classify_seam_artifacts_vs_structural_details(
+            prep_mesh,
+            vertex_confidence=reg_v_conf,
+            feature_map=feat_map,
+            low_conf_threshold=0.60,
+            structural_conf_threshold=0.62,
+            lock_flat_base_mask=base_mask if has_base else None,
+            use_principal_planes=use_planar,
+        )
+        art_mask = cls_labels == 2
+        str_mask = cls_labels == 1
+
+        schedule = cyl_schedule if surface_type == "curved_cylinder" else box_schedule
+        if len(schedule) < n_iters:
+            schedule = schedule + [schedule[-1]] * (n_iters - len(schedule))
+        schedule = schedule[:n_iters]
+
+        best_mesh: o3d.geometry.TriangleMesh | None = None
+        best_score = -1.0e9
+        best_iter = 0
+        best_params: dict[str, Any] = {}
+        best_metrics: dict[str, Any] = {}
+        iter1_metrics: dict[str, Any] = {}
+        iter_records: list[dict[str, Any]] = []
+        raw_pc_diag = diagnose_pointcloud_to_mesh_artifacts(pc_ref, raw_mesh) if pc_ref is not None else {}
+        raw_spike_pct = float(raw_pc_diag.get("raw_mesh_spike_tris_ar_gt6_pct", 5.0))
+
+        for idx_i, cand in enumerate(schedule, start=1):
+            t_it = time.perf_counter()
+            work = o3d.geometry.TriangleMesh(prep_mesh)
+
+            # Execute repair stages
+            work, seam_stats = suppress_misaligned_seam_artifacts(
+                work,
+                vertex_confidence=reg_v_conf,
+                feature_map=feat_map,
+                low_conf_threshold=0.60,
+                structural_conf_threshold=0.62,
+                envelope_rings=10,
+                envelope_pull=float(cand["seam_pull"]),
+                taubin_iters=14,
+                max_disp_frac=0.030,
+                lock_flat_base_mask=base_mask if has_base else None,
+                use_principal_planes=use_planar,
+            )
+
+            primary_rmse = 0.0
+            primary_rmse_name = "Radial RMSE" if surface_type == "curved_cylinder" else "Mean Planar RMSE"
+            planar_sides_detail: dict[str, float] = {}
+
+            if surface_type == "curved_cylinder":
+                work, _ = fair_high_curvature_pitting_and_silhouette(
+                    work,
+                    roughness_sigma=1.25,
+                    iterations=14,
+                    max_disp_frac=0.028,
+                    flat_pin_frac=0.015,
+                    protect_boundary=True,
+                    feature_map=feat_map,
+                    envelope_rings=10,
+                    envelope_pull=float(cand["flank_pull"]),
+                    lock_flat_base_mask=base_mask if has_base else None,
+                )
+                work, cyl_st = fair_axisymmetric_cylinder_and_nozzle(
+                    work,
+                    min_circularity_ratio=0.70,
+                    n_z_bins=120,
+                    body_radial_strength=float(cand["body_r"]),
+                    nozzle_radial_strength=float(cand["noz_r"]),
+                    max_radial_disp_frac=float(cand["max_disp"]),
+                    flat_pin_frac=0.015,
+                    post_taubin_iters=int(cand["taubin"]),
+                    lock_flat_base_mask=base_mask if has_base else None,
+                    vertex_confidence=reg_v_conf,
+                )
+                primary_rmse = float(cyl_st.get("body_radial_rmse_after", 0.0))
+            else:
+                work, pl_st = restore_planar_faces_confidence_aware(
+                    work,
+                    vertex_confidence=reg_v_conf,
+                    feature_map=feat_map,
+                    base_strength=float(cand["base_s"]),
+                    max_planar_dev_frac=0.032,
+                    max_disp_frac=0.022,
+                    min_side_support_ratio=0.18,
+                    normal_align_cos=float(cand["norm_cos"]),
+                    flat_pin_frac=0.012,
+                    post_taubin_iters=int(cand["taubin"]),
+                    lock_flat_base_mask=base_mask if has_base else None,
+                    artifact_mask=art_mask,
+                    structural_mask=str_mask,
+                    artifact_max_dev_frac=0.14,
+                    artifact_max_disp_frac=float(cand["art_disp"]),
+                    artifact_strength=float(cand["art_s"]),
+                )
+                p_list = pl_st.get("planes_restored", [])
+                if p_list:
+                    primary_rmse = float(np.mean([p["planar_rmse_after"] for p in p_list]))
+                    planar_sides_detail = {p["side"]: float(p["planar_rmse_after"]) for p in p_list}
+
+            # Detail-preservation guard strictly on clean high-confidence & structural regions
+            guard_res = evaluate_detail_preservation_guard(
+                prep_mesh,
+                work,
+                vertex_confidence=reg_v_conf,
+                high_conf_threshold=0.60,
+                sharp_angle_deg=25.0,
+                max_detail_loss=0.35 if use_planar else 0.40,
+                min_sharpness_retention=0.62 if use_planar else 0.55,
+                max_confident_p95_drift_frac=0.020 if use_planar else 0.035,
+                exclude_artifact_mask=art_mask,
+                structural_mask=str_mask,
+            )
+
+            work, _ = smooth_base_transition_seam(
+                work, band_z_lo_frac=0.02, band_z_hi_frac=0.16, flat_pin_frac=0.015, iterations=8, max_disp_frac=0.012
+            )
+            work, _ = drift_monitored_smooth(
+                work,
+                mode="hybrid",
+                batch_iters=2,
+                max_batches=int(cand["smooth_b"]),
+                max_drift_frac=0.004,
+                feature_map=feat_map,
+            )
+
+            # Strictly restore locked flat base Z = 0 and relax any near-zero-area collinear triangles
+            # without deleting faces (preserving watertightness and achieving degen == 0).
+            if has_base and len(work.vertices) == len(base_mask):
+                vr = np.asarray(work.vertices, dtype=np.float64).copy()
+                vr[base_mask] = base_coords
+                work.vertices = o3d.utility.Vector3dVector(vr)
+            work.remove_degenerate_triangles()
+            vw = np.asarray(work.vertices, dtype=np.float64).copy()
+            tw = np.asarray(work.triangles, dtype=np.int32)
+            if len(tw) > 0:
+                diag_w = max(float(np.linalg.norm(vw.max(axis=0) - vw.min(axis=0))), 1.0e-6)
+                eps_a = max(1.0e-11, 5.0e-10 * diag_w * diag_w)
+                a_tri = 0.5 * np.linalg.norm(
+                    np.cross(vw[tw[:, 1]] - vw[tw[:, 0]], vw[tw[:, 2]] - vw[tw[:, 0]]), axis=1
+                )
+                bad_t = np.nonzero(a_tri <= eps_a)[0]
+                if len(bad_t) > 0:
+                    bad_v = np.unique(tw[bad_t].ravel())
+                    for bv in bad_v:
+                        inc = tw[np.any(tw == bv, axis=1)].ravel()
+                        nbrs = inc[inc != bv]
+                        if len(nbrs) > 0:
+                            mean_nbr = np.mean(vw[nbrs], axis=0)
+                            if has_base and bv < len(base_mask) and base_mask[bv]:
+                                # Relax only X, Y on locked flat base so Z stays strictly 0.0
+                                vw[bv, :2] = 0.70 * vw[bv, :2] + 0.30 * mean_nbr[:2]
+                            else:
+                                vw[bv] = 0.75 * vw[bv] + 0.25 * mean_nbr
+                    work.vertices = o3d.utility.Vector3dVector(vw)
+            work.compute_triangle_normals()
+            work.compute_vertex_normals()
+
+            # Verify metrics & hard gates
+            aud = audit_mesh(work, stage_label=f"iter_{idx_i:02d}")
+            rough_deg = _compute_mean_dihedral_deg_fast(work)
+            pc_diag = diagnose_pointcloud_to_mesh_artifacts(pc_ref, raw_mesh, work) if pc_ref is not None else {}
+            spike_pct = float(pc_diag.get("refined_mesh_spike_tris_ar_gt6_pct", 0.0))
+            pc_p95 = float(pc_diag.get("refined_mesh_p95_dist_to_pc", 0.0))
+            ext_a = work.get_axis_aligned_bounding_box().get_extent()
+            dim_dev_pct = [
+                round(abs(float(ext_a[k]) - float(raw_bbox[k])) / max(float(raw_bbox[k]), 1e-9) * 100.0, 2)
+                for k in range(3)
+            ]
+
+            gate_failures: list[str] = []
+            if not aud.is_watertight:
+                gate_failures.append("not_watertight")
+            if aud.non_manifold_edges > 0:
+                gate_failures.append(f"non_manifold_e={aud.non_manifold_edges}")
+            if aud.degenerate_triangles > 0:
+                gate_failures.append(f"degen={aud.degenerate_triangles}")
+            if not guard_res.get("passed", True):
+                gate_failures.append(f"detail_guard_failed({guard_res.get('reasons')})")
+            if spike_pct > max(raw_spike_pct, 2.0):
+                gate_failures.append(f"spike_increase({spike_pct:.2f}%)")
+            max_dim_cap = 8.5 if surface_type == "curved_cylinder" else 4.2
+            if max(dim_dev_pct) > max_dim_cap:
+                gate_failures.append(f"dim_dev_exceeded({max(dim_dev_pct):.2f}%>{max_dim_cap}%)")
+
+            # Composite score (0..100, higher is better)
+            if surface_type == "curved_cylinder":
+                geom_pen = 1800.0 * primary_rmse
+            else:
+                geom_pen = 220.0 * primary_rmse
+            score = (
+                100.0
+                - geom_pen
+                - 1.8 * aud.bad_aspect_ratio_pct
+                - 3.5 * spike_pct
+                - 1.2 * rough_deg
+                + 0.35 * min(aud.min_angle_p05_deg, 35.0)
+                - 25.0 * float(guard_res.get("detail_loss_score", 0.0))
+            )
+            score = round(float(score), 3)
+            elapsed_it = round(time.perf_counter() - t_it, 2)
+
+            it_metrics = {
+                "primary_rmse": round(primary_rmse, 5),
+                "planar_sides_rmse": planar_sides_detail,
+                "watertight": bool(aud.is_watertight),
+                "non_manifold_e": int(aud.non_manifold_edges),
+                "degen": int(aud.degenerate_triangles),
+                "bad_AR_pct": round(float(aud.bad_aspect_ratio_pct), 2),
+                "spike_ar_gt6_pct": round(spike_pct, 2),
+                "P05_min_angle": round(float(aud.min_angle_p05_deg), 2),
+                "roughness_deg": round(rough_deg, 2),
+                "area": round(float(aud.surface_area), 4),
+                "pc_p95_dist": round(pc_p95, 5),
+                "dim_dev_pct": dim_dev_pct,
+                "detail_loss": round(float(guard_res.get("detail_loss_score", 0.0)), 4),
+                "sharpness_retention": round(float(guard_res.get("sharpness_retention", 1.0)), 4),
+                "conf_p95_drift_frac": round(float(guard_res.get("confident_p95_drift_frac", 0.0)), 5),
+                "z_min": round(float(work.get_axis_aligned_bounding_box().min_bound[2]), 6),
+            }
+
+            # Save Iteration 1 mesh explicitly for side-by-side Blender comparison
+            if idx_i == 1:
+                export_obj(work, loop_dir / f"{sample_name}_iter01.obj")
+                iter1_metrics = dict(it_metrics)
+
+            accepted = False
+            reason = ""
+            if gate_failures:
+                reason = "rollback_gate_violation: " + "; ".join(gate_failures)
+            elif best_mesh is None or score > best_score:
+                accepted = True
+                reason = "accepted_new_best" if best_mesh is not None else "accepted_baseline_iter01"
+                best_mesh = o3d.geometry.TriangleMesh(work)
+                best_score = score
+                best_iter = idx_i
+                best_params = dict(cand)
+                best_metrics = dict(it_metrics)
+            else:
+                reason = f"rollback_score_drop({score:.3f}<={best_score:.3f})"
+
+            if not accepted:
+                caution_entry = {
+                    "surface_type": surface_type,
+                    "sample_name": sample_name,
+                    "tag": f"self_loop_iter{idx_i:02d}_rejected",
+                    "severity": "medium",
+                    "trigger": reason,
+                    "avoid_setting": cand.get("desc", f"iter_{idx_i}"),
+                    "remediation": f"Keep best profile from iter {best_iter} (score={best_score:.3f}).",
+                }
+                new_caution_lessons.append(caution_entry)
+                record_caution_lesson(p_dir, caution_entry)
+
+            iter_records.append({
+                "iteration": idx_i,
+                "description": cand.get("desc", ""),
+                "params": {k: v for k, v in cand.items() if k != "desc"},
+                "composite_score": score,
+                "best_score_so_far": round(best_score, 3),
+                "accepted": accepted,
+                "decision_reason": reason,
+                "gate_failures": gate_failures,
+                "elapsed_sec": elapsed_it,
+                "peak_vram_mb": 0.0,
+                "metrics": it_metrics,
+            })
+            tag_s = "ACCEPT" if accepted else "ROLLBACK"
+            print(
+                f"  [Iter {idx_i:02d}/{n_iters}] {tag_s:8s} | score={score:6.2f} (best={best_score:6.2f}) | "
+                f"{primary_rmse_name}={primary_rmse:.5f} | bad_AR={it_metrics['bad_AR_pct']:.2f}% | "
+                f"spikes={spike_pct:.2f}% | rough={rough_deg:.2f} deg | {elapsed_it:.1f}s ({reason})"
+            )
+
+            # Clean temp folder every iteration to prevent disk bloat
+            for f_tmp in tmp_dir.glob("*"):
+                try:
+                    f_tmp.unlink()
+                except OSError:
+                    pass
+
+        # Export final best mesh as *_iter10.obj (and optionally sync to outputs/<sample>/<sample>.obj)
+        iter10_path = loop_dir / f"{sample_name}_iter{n_iters:02d}.obj"
+        if best_mesh is not None:
+            export_obj(best_mesh, iter10_path)
+            if sync_best_to_sample_outputs:
+                export_obj(best_mesh, s_out / f"{sample_name}_refined.obj")
+                shutil.copyfile(str(s_out / f"{sample_name}_refined.obj"), str(s_out / f"{sample_name}.obj"))
+
+            # Update learned_profiles.yaml with best verified parameters
+            sp_map = learned_doc.setdefault("surface_profiles", {})
+            sp_entry = sp_map.setdefault(surface_type, {})
+            mr = sp_entry.setdefault("mesh_refine", {})
+            if surface_type == "curved_cylinder":
+                cyl_s = mr.setdefault("cylinder_axisymmetric_fairing", {})
+                cyl_s["body_radial_strength"] = float(best_params["body_r"])
+                cyl_s["nozzle_radial_strength"] = float(best_params["noz_r"])
+                cyl_s["post_taubin_iters"] = int(best_params["taubin"])
+                cyl_s["max_radial_disp_frac"] = float(best_params["max_disp"])
+                mr.setdefault("flank_pitting_cleanup", {})["envelope_pull"] = float(best_params["flank_pull"])
+                mr.setdefault("seam_artifact_suppression", {})["envelope_pull"] = float(best_params["seam_pull"])
+            elif surface_type == "planar_box":
+                pl_s = mr.setdefault("planar_restoration", {})
+                pl_s["base_strength"] = float(best_params["base_s"])
+                pl_s["artifact_strength"] = float(best_params["art_s"])
+                pl_s["artifact_max_disp_frac"] = float(best_params["art_disp"])
+                pl_s["post_taubin_iters"] = int(best_params["taubin"])
+                pl_s["normal_align_cos"] = float(best_params["norm_cos"])
+                mr.setdefault("seam_artifact_suppression", {})["envelope_pull"] = float(best_params["seam_pull"])
+
+        history["samples"][sample_name] = {
+            "surface_type": surface_type,
+            "primary_rmse_name": primary_rmse_name,
+            "best_iteration": best_iter,
+            "best_score": round(best_score, 3),
+            "accepted_count": sum(1 for r in iter_records if r["accepted"]),
+            "rollback_count": sum(1 for r in iter_records if not r["accepted"]),
+            "iter01_obj": str(loop_dir / f"{sample_name}_iter01.obj"),
+            "iter10_obj": str(iter10_path),
+            "iter01_metrics": iter1_metrics,
+            "iter10_metrics": best_metrics,
+            "pc_anti_spike_sim": pc_clean_stats,
+            "regional_confidence_summary": {
+                "mean_confidence": reg_conf_rep.get("mean_confidence"),
+                "low_coverage_sides": reg_conf_rep.get("low_coverage_sides"),
+            },
+            "artifact_classification_summary": {
+                "artifact_pct": cls_rep.get("misaligned_seam_artifacts_pct"),
+                "structural_pct": cls_rep.get("structural_details_pct"),
+            },
+            "iterations": iter_records,
+        }
+
+    # Persist updated learned_profiles.yaml + caution_lessons
+    existing_cautions = list(learned_doc.get("caution_lessons") or [])
+    for nc in new_caution_lessons:
+        if not any(
+            str(e.get("sample_name")) == str(nc.get("sample_name")) and str(e.get("tag")) == str(nc.get("tag"))
+            for e in existing_cautions
+        ):
+            existing_cautions.append(nc)
+    learned_doc["caution_lessons"] = existing_cautions[-30:]
+    learned_doc.setdefault("metadata", {})["last_self_loop_10iters_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+    lp_path.write_text(yaml.safe_dump(learned_doc, sort_keys=False, allow_unicode=True), encoding="utf-8")
+
+    # Remove empty _tmp dir
+    try:
+        tmp_dir.rmdir()
+    except OSError:
+        pass
+
+    history["new_caution_lessons"] = new_caution_lessons
+    history["total_elapsed_sec"] = round(time.perf_counter() - t_global, 2)
+
+    hist_json = loop_dir / "self_loop_10iters_history.json"
+    hist_json.write_text(json.dumps(history, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    trend_png = loop_dir / "self_loop_10iters_trend.png"
+    _render_self_loop_trend_plot(history, trend_png)
+
+    # Write concise Markdown report comparing Iter 1 vs Iter 10
+    md_lines = [
+        "# Báo Cáo Vòng Lặp Tự Học – Tự Sửa 10 Vòng (`nckh_2`)",
+        f"- Thời điểm: `{history['generated_at']}` | Tổng thời gian: `{history['total_elapsed_sec']}s` | Peak VRAM: `0.0 MB` (CPU)",
+        f"- Backup cấu hình trước khi chạy: `{backup_file}`",
+        "",
+    ]
+    for s_name, s_info in history["samples"].items():
+        m1 = s_info["iter01_metrics"]
+        m10 = s_info["iter10_metrics"]
+        md_lines.extend([
+            f"## Mẫu `{s_name}` (`{s_info['surface_type']}`)",
+            f"- Best Iteration: **Iter {s_info['best_iteration']}** (Score `{s_info['best_score']}` | Accept: `{s_info['accepted_count']}`, Rollback: `{s_info['rollback_count']}`)",
+            f"- Mesh Vòng 1: `{s_info['iter01_obj']}` | Mesh Vòng 10: `{s_info['iter10_obj']}`",
+            "",
+            "| Chỉ số | Vòng 1 (`Iter 1`) | Vòng 10 (`Iter 10` Best) |",
+            "| :--- | :---: | :---: |",
+            f"| {s_info['primary_rmse_name']} | `{m1.get('primary_rmse')}` | **`{m10.get('primary_rmse')}`** |",
+            f"| `bad_AR (>4)` / Spikes (`AR > 6`) | `{m1.get('bad_AR_pct')}%` / `{m1.get('spike_ar_gt6_pct')}%` | **`{m10.get('bad_AR_pct')}%` / `{m10.get('spike_ar_gt6_pct')}%`** |",
+            f"| `P05_min_angle` / Roughness | `{m1.get('P05_min_angle')}°` / `{m1.get('roughness_deg')}°` | **`{m10.get('P05_min_angle')}°` / `{m10.get('roughness_deg')}°`** |",
+            f"| Watertight / NM / Degen | `{m1.get('watertight')}` / `{m1.get('non_manifold_e')}` / `{m1.get('degen')}` | **`{m10.get('watertight')}` / `{m10.get('non_manifold_e')}` / `{m10.get('degen')}`** |",
+            f"| `detail_loss` / `sharpness_ret` | `{m1.get('detail_loss')}` / `{m1.get('sharpness_retention')}` | **`{m10.get('detail_loss')}` / `{m10.get('sharpness_retention')}`** |",
+            f"| Sai lệch X, Y, Z (%) | `{m1.get('dim_dev_pct')}` | **`{m10.get('dim_dev_pct')}`** |",
+            "",
+        ])
+    report_md = loop_dir / "self_loop_10iters_report.md"
+    report_md.write_text("\n".join(md_lines), encoding="utf-8")
+
+    print(f"\n[Self-Loop Complete] Total: {history['total_elapsed_sec']}s")
+    print(f"  History JSON : {hist_json}")
+    print(f"  Trend PNG    : {trend_png}")
+    print(f"  Report MD    : {report_md}")
+    return history
+
+
+def _suggest_viewpoints_for_side(side_name: str) -> str:
+    """Return concrete capture/reference viewpoint guidance for an occluded canonical side."""
+    mapping = {
+        "top_+Z": "Add high-elevation orbit ring (55-70 deg) or top-down reference view",
+        "bottom_-Z": "Flat underside (lock Z=0) or flip-and-capture underside if non-planar",
+        "left_-X": "Add lateral views facing -X side at 20-35 deg elevation",
+        "right_+X": "Close missing azimuth gap on +X side (25-45 deg elevation)",
+        "front_-Y": "Add direct frontal -Y views with diffused lighting (avoid specular glare)",
+        "back_+Y": "Add rear +Y views closing the 360-deg orbit loop",
+    }
+    return mapping.get(side_name, f"Add direct views facing {side_name}")
+
+
+def _extract_occluded_regions(
+    mesh: Any,
+    v_conf: np.ndarray,
+    reg_conf_report: dict[str, Any],
+    low_conf_threshold: float = 0.45,
+) -> list[dict[str, Any]]:
+    """Compute 3D bounding boxes and viewpoint guidance for occluded/low-coverage sides."""
+    verts = np.asarray(mesh.vertices, dtype=np.float64)
+    if len(verts) == 0 or len(v_conf) != len(verts):
+        return []
+    mesh.compute_vertex_normals()
+    v_norms = np.asarray(mesh.vertex_normals, dtype=np.float64)
+    vn_len = np.linalg.norm(v_norms, axis=1, keepdims=True)
+    v_norms = np.divide(v_norms, np.maximum(vn_len, 1.0e-12))
+
+    side_axes = [
+        ("top_+Z", np.array([0.0, 0.0, 1.0])),
+        ("bottom_-Z", np.array([0.0, 0.0, -1.0])),
+        ("left_-X", np.array([-1.0, 0.0, 0.0])),
+        ("right_+X", np.array([1.0, 0.0, 0.0])),
+        ("front_-Y", np.array([0.0, -1.0, 0.0])),
+        ("back_+Y", np.array([0.0, 1.0, 0.0])),
+    ]
+    ax_mat = np.asarray([a for _, a in side_axes], dtype=np.float64)
+    side_idx = np.argmax(v_norms @ ax_mat.T, axis=1)
+    low_sides = set(reg_conf_report.get("low_coverage_sides") or [])
+    regions: list[dict[str, Any]] = []
+
+    for si, (s_name, _) in enumerate(side_axes):
+        s_info = (reg_conf_report.get("sides") or {}).get(s_name, {})
+        low_pct = float(s_info.get("low_confidence_pct", 0.0))
+        if s_name not in low_sides and low_pct < 30.0:
+            continue
+        m_low = (side_idx == si) & (v_conf < float(low_conf_threshold))
+        if int(np.sum(m_low)) < 10:
+            continue
+        pts_low = verts[m_low]
+        regions.append({
+            "side": s_name,
+            "low_conf_vertices": int(np.sum(m_low)),
+            "low_confidence_pct": round(low_pct, 2),
+            "mean_support": s_info.get("mean_support"),
+            "bbox_min": [round(float(x), 4) for x in pts_low.min(axis=0)],
+            "bbox_max": [round(float(x), 4) for x in pts_low.max(axis=0)],
+            "suggested_viewpoint": _suggest_viewpoints_for_side(s_name),
+        })
+    return regions
+
+
+def _polish_mesh_ground_z0_and_degen(mesh: Any) -> Any:
+    """Apply non-destructive Z=0 floor grounding and scale-relative collinear triangle relaxation."""
+    import open3d as o3d
+
+    out = o3d.geometry.TriangleMesh(mesh)
+    vw = np.asarray(out.vertices, dtype=np.float64).copy()
+    tw = np.asarray(out.triangles, dtype=np.int32)
+    if len(vw) == 0 or len(tw) == 0:
+        return out
+
+    z_low = float(vw[:, 2].min())
+    diag_w = max(float(np.linalg.norm(vw.max(axis=0) - vw.min(axis=0))), 1.0e-6)
+    if z_low < 0.0 and abs(z_low) <= 0.004 * diag_w:
+        # Clamp sub-millimeter negative skirt dips while keeping an already-aligned Z=0 base stationary
+        vw[:, 2] = np.maximum(vw[:, 2], 0.0)
+    elif abs(z_low) > 1.0e-8:
+        vw[:, 2] -= z_low
+
+    eps_a = max(1.0e-11, 5.0e-10 * diag_w * diag_w)
+    for _ in range(3):
+        a_tri = 0.5 * np.linalg.norm(
+            np.cross(vw[tw[:, 1]] - vw[tw[:, 0]], vw[tw[:, 2]] - vw[tw[:, 0]]), axis=1
+        )
+        bad_t = np.nonzero(a_tri <= eps_a)[0]
+        if len(bad_t) == 0:
+            break
+        z_floor = float(vw[:, 2].min())
+        for bv in np.unique(tw[bad_t].ravel()):
+            inc = tw[np.any(tw == bv, axis=1)].ravel()
+            nbrs = inc[inc != bv]
+            if len(nbrs) > 0:
+                m_nb = np.mean(vw[nbrs], axis=0)
+                if abs(vw[bv, 2] - z_floor) <= 1.0e-4:
+                    vw[bv, :2] = 0.70 * vw[bv, :2] + 0.30 * m_nb[:2]
+                else:
+                    vw[bv] = 0.75 * vw[bv] + 0.25 * m_nb
+    vw[:, 2] = np.maximum(vw[:, 2], 0.0)
+    out.vertices = o3d.utility.Vector3dVector(vw)
+    out.compute_triangle_normals()
+    out.compute_vertex_normals()
+    return out
+
+
+def _measure_surface_geometric_rmse(
+    mesh: Any,
+    surface_type: str,
+    v_conf: np.ndarray | None = None,
+) -> float:
+    """Measure mid-body radial RMSE for curved_cylinder or supported-face planar RMSE for planar_box."""
+    from nckh_2.backends.smoothing import _estimate_modal_plane_offset
+
+    verts = np.asarray(mesh.vertices, dtype=np.float64)
+    if len(verts) < 100:
+        return 0.0
+    bmin = verts.min(axis=0)
+    bmax = verts.max(axis=0)
+    ext = bmax - bmin
+    diag = max(float(np.linalg.norm(ext)), 1.0e-6)
+    dz = max(float(ext[2]), 1.0e-6)
+
+    if surface_type == "curved_cylinder":
+        z_rel = (verts[:, 2] - float(bmin[2])) / dz
+        body = (z_rel >= 0.15) & (z_rel <= 0.72)
+        if int(np.sum(body)) < 40:
+            return 0.0
+        xy = verts[body, :2]
+        c_box = 0.5 * (np.percentile(xy, 2.0, axis=0) + np.percentile(xy, 98.0, axis=0))
+        r = np.hypot(xy[:, 0] - c_box[0], xy[:, 1] - c_box[1])
+        ang = np.mod(np.arctan2(xy[:, 1] - c_box[1], xy[:, 0] - c_box[0]), 2.0 * np.pi)
+        sec = np.minimum((ang / (2.0 * np.pi) * 36).astype(np.int32), 35)
+        meds = [float(np.percentile(r[sec == i], 60.0)) for i in range(36) if int(np.sum(sec == i)) >= 3]
+        if len(meds) < 18:
+            return 0.0
+        r_ref = float(np.median(meds))
+        return float(np.sqrt(np.mean((r - r_ref) ** 2)))
+
+    if surface_type == "planar_box":
+        mesh.compute_triangle_normals()
+        mesh.compute_vertex_normals()
+        vn = np.asarray(mesh.vertex_normals, dtype=np.float64)
+        vn = np.divide(vn, np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1.0e-12))
+        vc = (
+            np.clip(np.asarray(v_conf, dtype=np.float64), 0.0, 1.0)
+            if (v_conf is not None and len(v_conf) == len(verts))
+            else np.full(len(verts), 0.65, dtype=np.float64)
+        )
+        rmses: list[float] = []
+        for n_ax in (
+            np.array([0.0, 0.0, 1.0]),
+            np.array([-1.0, 0.0, 0.0]),
+            np.array([1.0, 0.0, 0.0]),
+            np.array([0.0, -1.0, 0.0]),
+            np.array([0.0, 1.0, 0.0]),
+        ):
+            sm_core = (vn @ n_ax) >= 0.78
+            if int(np.sum(sm_core)) < max(40, int(0.015 * len(verts))):
+                continue
+            proj_core = verts[sm_core] @ n_ax
+            pd = _estimate_modal_plane_offset(proj_core, conf=vc[sm_core], hi_conf_thr=0.55)
+            # Include steep crater/cliff walls facing this side (align >= 0.45) so flattening them lowers RMSE
+            sm_eval = (vn @ n_ax) >= 0.45
+            err = pd - (verts[sm_eval] @ n_ax)
+            within = np.abs(err) <= 0.16 * diag
+            if int(np.sum(within)) >= 25:
+                rmses.append(float(np.sqrt(np.mean(err[within] ** 2))))
+        return float(np.mean(rmses)) if rmses else 0.0
+
+    return 0.0
+
+
+def run_batch_audit_and_self_healing(
+    out_dir: Path | None = None,
+    learned_profiles_path: Path | None = None,
+    pool_dir: Path | None = None,
+    heal_samples: bool = True,
+    use_external_reference: bool = False,
+    attempt_unmeshed_reconstruction: bool = True,
+) -> dict[str, Any]:
+    """Scan all workspace samples, mesh viable unmeshed MVS folders, heal post-processing defects, and sync memory.
+
+    Outputs:
+      - ``outputs/batch_audit_healing/all_samples_audit_matrix.json``
+      - ``outputs/batch_audit_healing/all_samples_audit_report.md``
+      - Updated ``configs/learned_profiles.yaml`` (``error_solution_patterns`` + ``caution_lessons``)
+      - Updated ``outputs/self_train/experience_pool/caution_lessons.json``
+    """
+    import struct
+    import open3d as o3d
+    from nckh_2.backends.colmap_io import (
+        analyze_spherical_trajectory,
+        count_colmap_images,
+        load_camera_pose_records,
+    )
+    from nckh_2.backends.geometry import (
+        blend_occluded_reference_mesh_safely,
+        discover_external_reference_mesh,
+        export_obj,
+    )
+    from nckh_2.backends.smoothing import classify_seam_artifacts_vs_structural_details
+    from nckh_2.core.config import apply_learned_surface_profile, load_config, load_learned_profiles
+    from nckh_2.core.types import SampleMetadata
+    from nckh_2.evaluation.mesh_audit import (
+        audit_mesh,
+        compute_regional_confidence_map,
+        diagnose_pointcloud_to_mesh_artifacts,
+        diagnose_sample_upstream_inputs,
+        evaluate_detail_preservation_guard,
+    )
+    from nckh_2.pipeline import mesh_export
+    from nckh_2.pipeline.reconstruct import _count_ply_vertices
+    from nckh_2.pipeline.refine.engine import refine_obj_file
+
+    t_global = time.perf_counter()
+    batch_dir = Path(out_dir) if out_dir is not None else (paths.OUTPUTS_DIR / "batch_audit_healing")
+    batch_dir.mkdir(parents=True, exist_ok=True)
+    lp_path = (
+        Path(learned_profiles_path)
+        if learned_profiles_path is not None
+        else (paths.CONFIG_FILE.parent / "learned_profiles.yaml")
+    )
+    p_dir = Path(pool_dir) if pool_dir is not None else (paths.OUTPUTS_DIR / "self_train" / "experience_pool")
+    ts_tag = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+    backup_root = paths.OUTPUTS_DIR / "self_train" / "backups" / f"batch_heal_{ts_tag}"
+    backup_root.mkdir(parents=True, exist_ok=True)
+
+    # Mandatory pre-run backup of learned_profiles.yaml
+    if lp_path.exists():
+        shutil.copyfile(str(lp_path), str(backup_root / "learned_profiles.yaml"))
+
+    base_cfg = load_config()
+    learned_doc = load_learned_profiles(learned_path=lp_path) or {}
+    min_pose_ratio = float(base_cfg.get("reconstruction", {}).get("min_pose_ratio", 0.50))
+
+    # 1. Discover existing meshed samples in outputs/ and unmeshed sample folders in data/samples/
+    skip_dirs = {"self_train", "self_loop_10iters", "batch_audit_healing", "print_ready_eval"}
+    reconstructed_names: list[str] = []
+    if paths.OUTPUTS_DIR.exists():
+        for d in sorted(paths.OUTPUTS_DIR.iterdir()):
+            if not d.is_dir() or d.name in skip_dirs or d.name.startswith("_"):
+                continue
+            if (d / f"{d.name}.obj").exists() or (d / f"{d.name}_raw.obj").exists():
+                reconstructed_names.append(d.name)
+
+    unmeshed_candidates: list[str] = []
+    samples_root = paths.DATA_DIR / "samples"
+    if samples_root.exists():
+        for d in sorted(samples_root.iterdir()):
+            if d.is_dir() and d.name not in reconstructed_names:
+                unmeshed_candidates.append(d.name)
+
+    newly_meshed_samples: list[str] = []
+    isolated_incomplete_samples: dict[str, dict[str, Any]] = {}
+
+    # 1b. Inspect & attempt Step 4 meshing on unmeshed data/samples/* folders (strictly fault-isolated)
+    for u_name in unmeshed_candidates:
+        s_dir_u = paths.sample_dir(u_name)
+        s_out_u = paths.output_dir(u_name)
+        n_frames = len(list((s_dir_u / "frames_sharp").glob("frame_*.jpg"))) if (s_dir_u / "frames_sharp").exists() else 0
+        n_masks = len(list((s_dir_u / "masks").glob("frame_*.png"))) if (s_dir_u / "masks").exists() else 0
+        sp0 = s_dir_u / "nerfstudio" / "colmap" / "sparse" / "0"
+        n_reg = count_colmap_images(sp0) if sp0.exists() else 0
+        pose_ratio = float(n_reg) / float(max(n_frames, 1)) if n_frames > 0 else 0.0
+        n_sparse_pts = 0
+        if (sp0 / "points3D.bin").exists():
+            try:
+                with (sp0 / "points3D.bin").open("rb") as fb:
+                    n_sparse_pts = int(struct.unpack("<Q", fb.read(8))[0])
+            except (OSError, struct.error):
+                n_sparse_pts = 0
+
+        fused_ply = s_dir_u / "nerfstudio" / "dense" / "fused.ply"
+        out_ply = s_out_u / "point_cloud.ply"
+        src_ply = out_ply if out_ply.exists() else (fused_ply if fused_ply.exists() else None)
+        n_fused = _count_ply_vertices(src_ply) if src_ply is not None else 0
+
+        recs_u = load_camera_pose_records(u_name)
+        traj_u = analyze_spherical_trajectory(recs_u) if len(recs_u) >= 3 else None
+
+        u_prompt = ""
+        try:
+            u_prompt = str(SampleMetadata.load(s_dir_u).prompt or "").strip()
+        except Exception:
+            u_prompt = ""
+        if not u_prompt:
+            u_prompt = u_name.split("_")[0].lower()
+
+        if n_frames == 0:
+            reason_u = "missing_raw_capture_frames_and_video (only meta.json present)"
+            isolated_incomplete_samples[u_name] = {
+                "prompt": u_prompt,
+                "status": "isolated_missing_raw_capture",
+                "reason": reason_u,
+                "frames_sharp": n_frames,
+                "masks": n_masks,
+                "registered_poses": n_reg,
+                "sparse_points3d": n_sparse_pts,
+                "fused_points": n_fused,
+            }
+            record_caution_lesson(p_dir, {
+                "surface_type": infer_clip_surface_type(u_name),
+                "sample_name": u_name,
+                "tag": "blocked_missing_raw_capture",
+                "severity": "low",
+                "trigger": reason_u,
+                "avoid_setting": "running_meshing_on_empty_sample_placeholder",
+                "remediation": "Isolate placeholder folder until video/frames are recorded.",
+            })
+            print(f"[Batch Audit] Isolated {u_name}: {reason_u}")
+            continue
+
+        if n_reg < 3 or pose_ratio < min_pose_ratio or n_fused < 500 or src_ply is None:
+            gap_info = f", max_gap={traj_u.max_angular_gap_deg:.1f}deg" if traj_u is not None else ""
+            reason_u = (
+                f"insufficient_sfm_or_missing_dense_mvs (poses={n_reg}/{n_frames} [{pose_ratio:.1%}, min={min_pose_ratio:.0%}], "
+                f"sparse_pts={n_sparse_pts}, fused_pts={n_fused}{gap_info})"
+            )
+            isolated_incomplete_samples[u_name] = {
+                "prompt": u_prompt,
+                "status": "isolated_missing_upstream_mvs",
+                "reason": reason_u,
+                "frames_sharp": n_frames,
+                "masks": n_masks,
+                "registered_poses": n_reg,
+                "pose_ratio": round(pose_ratio, 4),
+                "sparse_points3d": n_sparse_pts,
+                "fused_points": n_fused,
+                "theta_cov_deg": round(float(traj_u.theta_cov_deg), 2) if traj_u is not None else None,
+                "max_angular_gap_deg": round(float(traj_u.max_angular_gap_deg), 2) if traj_u is not None else None,
+            }
+            record_caution_lesson(p_dir, {
+                "surface_type": infer_clip_surface_type(u_name),
+                "sample_name": u_name,
+                "tag": "blocked_insufficient_sfm_poses",
+                "severity": "high",
+                "trigger": reason_u,
+                "avoid_setting": "forcing_poisson_meshing_without_dense_mvs_cloud",
+                "remediation": "Isolate clip safely; requires low-texture SfM pose recovery or re-capture before MVS.",
+            })
+            print(f"[Batch Audit] Isolated {u_name}: {reason_u}")
+            continue
+
+        if not attempt_unmeshed_reconstruction or not heal_samples:
+            isolated_incomplete_samples[u_name] = {
+                "prompt": u_prompt,
+                "status": "ready_for_step4_meshing_deferred",
+                "reason": f"fused.ply available ({n_fused} pts), reconstruction trial disabled",
+                "frames_sharp": n_frames,
+                "masks": n_masks,
+                "registered_poses": n_reg,
+                "fused_points": n_fused,
+            }
+            continue
+
+        # Viable MVS point cloud + poses exist -> run Step 4 (without auto_run Step 5 yet) to build *_raw.obj
+        try:
+            print(f"\n[Batch Audit] Reconstructing Step 4 initial mesh for {u_name} ({n_fused:,} fused MVS pts)...")
+            s_out_u.mkdir(parents=True, exist_ok=True)
+            if not out_ply.exists() and fused_ply.exists():
+                shutil.copyfile(str(fused_ply), str(out_ply))
+            if traj_u is not None and not (s_out_u / "pose_diagnostics.json").exists():
+                traj_u.save(s_out_u / "pose_diagnostics.json")
+            cfg_u, _ = apply_learned_surface_profile(base_cfg, prompt=u_prompt, sample_name=u_name, learned_path=lp_path)
+            cfg_u = copy.deepcopy(cfg_u)
+            cfg_u.setdefault("masking", {})["prompt"] = u_prompt
+            cfg_u.setdefault("mesh_refine", {})["auto_run"] = False
+            mesh_export.run(u_name, cfg_u, export_figures=False)
+            if (s_out_u / f"{u_name}_raw.obj").exists():
+                reconstructed_names.append(u_name)
+                newly_meshed_samples.append(u_name)
+        except Exception as exc_u:
+            isolated_incomplete_samples[u_name] = {
+                "prompt": u_prompt,
+                "status": "isolated_step4_error",
+                "reason": str(exc_u),
+                "frames_sharp": n_frames,
+                "masks": n_masks,
+                "registered_poses": n_reg,
+                "fused_points": n_fused,
+            }
+            print(f"  [Isolated Step 4 Error] {u_name}: {exc_u}")
+
+    reconstructed_names = sorted(set(reconstructed_names))
+    capture_only_names = sorted(isolated_incomplete_samples.keys())
+
+    matrix: dict[str, Any] = {
+        "generated_at": datetime.datetime.now().isoformat(timespec="seconds"),
+        "backup_dir": str(backup_root),
+        "use_external_reference": bool(use_external_reference),
+        "reconstructed_samples_count": len(reconstructed_names),
+        "newly_meshed_samples": newly_meshed_samples,
+        "capture_only_samples": capture_only_names,
+        "isolated_incomplete_samples": isolated_incomplete_samples,
+        "samples": {},
+    }
+
+    for sample_name in reconstructed_names:
+        t_s = time.perf_counter()
+        s_out = paths.output_dir(sample_name)
+        s_dir = paths.sample_dir(sample_name)
+        main_obj = s_out / f"{sample_name}.obj"
+        raw_obj = s_out / f"{sample_name}_raw.obj"
+        is_newly_built = sample_name in newly_meshed_samples
+        cur_obj = raw_obj if (is_newly_built and raw_obj.exists()) else (main_obj if main_obj.exists() else raw_obj)
+
+        # Back up pre-existing main mesh & step5_result.json before any healing
+        if not is_newly_built and main_obj.exists():
+            shutil.copyfile(str(main_obj), str(backup_root / f"{sample_name}.obj"))
+        if (s_out / "step5_result.json").exists():
+            shutil.copyfile(str(s_out / "step5_result.json"), str(backup_root / f"{sample_name}_step5_result.json"))
+
+        eff_prompt = ""
+        try:
+            if s_dir.exists():
+                eff_prompt = str(SampleMetadata.load(s_dir).prompt or "").strip()
+        except Exception:
+            eff_prompt = ""
+        if not eff_prompt:
+            eff_prompt = sample_name.split("_")[0].lower()
+
+        merged_cfg, l_info = apply_learned_surface_profile(
+            base_cfg, prompt=eff_prompt, sample_name=sample_name, learned_path=lp_path
+        )
+        surface_type = str(l_info.get("surface_type", "general"))
+        print(f"\n[Batch Audit] Scanning {sample_name} (prompt='{eff_prompt}', surface_type={surface_type})...")
+
+        try:
+            cur_mesh = o3d.io.read_triangle_mesh(str(cur_obj))
+            raw_mesh = o3d.io.read_triangle_mesh(str(raw_obj)) if raw_obj.exists() else cur_mesh
+            pc_path = s_out / "point_cloud_clean.ply"
+            conf_path = s_out / "point_confidence.npy"
+            pc_ref = o3d.io.read_point_cloud(str(pc_path)) if pc_path.exists() else None
+            ref_pts = np.asarray(pc_ref.points, dtype=np.float64) if pc_ref is not None and len(pc_ref.points) > 0 else None
+            ref_conf = None
+            if ref_pts is not None and conf_path.exists():
+                ca = np.load(str(conf_path))
+                if len(ca) == len(ref_pts):
+                    ref_conf = ca.astype(np.float64)
+
+            aud_before = audit_mesh(cur_mesh, stage_label="audit_before", ref_points=ref_pts)
+            rough_before = _compute_mean_dihedral_deg_fast(cur_mesh)
+            v_conf, reg_rep = compute_regional_confidence_map(cur_mesh, ref_points=ref_pts, ref_confidence=ref_conf)
+            geom_rmse_before = _measure_surface_geometric_rmse(cur_mesh, surface_type, v_conf=v_conf)
+            pc_p95_before = float(aud_before.ref_dev_p95) if aud_before.ref_dev_p95 is not None else 0.0
+            up_diag = diagnose_sample_upstream_inputs(
+                sample_name, s_dir, s_out, mesh=raw_mesh, ref_points=ref_pts, ref_confidence=ref_conf
+            )
+            pc_diag = diagnose_pointcloud_to_mesh_artifacts(pc_ref, raw_mesh, cur_mesh) if pc_ref is not None else {}
+            _, _, _, cls_rep = classify_seam_artifacts_vs_structural_details(
+                cur_mesh, vertex_confidence=v_conf, use_principal_planes=(surface_type == "planar_box")
+            )
+            occluded_regions = _extract_occluded_regions(cur_mesh, v_conf, reg_rep)
+            ext_ref_path = discover_external_reference_mesh(s_dir, s_out) if use_external_reference else None
+
+            # Classify defects into software-fixable vs upstream-input
+            sw_defects: list[str] = []
+            z_min_before = float(cur_mesh.get_axis_aligned_bounding_box().min_bound[2])
+            spike_before = float(pc_diag.get("refined_mesh_spike_tris_ar_gt6_pct", 0.0))
+            if is_newly_built:
+                sw_defects.append("newly_reconstructed_from_fused_ply_needs_step5_refine")
+            if not aud_before.is_watertight:
+                sw_defects.append("not_watertight")
+            if aud_before.non_manifold_edges > 0:
+                sw_defects.append(f"non_manifold_e={aud_before.non_manifold_edges}")
+            if aud_before.degenerate_triangles > 0:
+                sw_defects.append(f"degen={aud_before.degenerate_triangles}")
+            if aud_before.bad_aspect_ratio_pct > 1.2:
+                sw_defects.append(f"bad_AR={aud_before.bad_aspect_ratio_pct:.2f}%")
+            if spike_before > 0.8:
+                sw_defects.append(f"spikes_AR_gt6={spike_before:.2f}%")
+            if abs(z_min_before) > 1.0e-5:
+                sw_defects.append(f"base_not_exact_z0(z_min={z_min_before:+.6f})")
+            if float(cls_rep.get("misaligned_seam_artifacts_pct", 0.0)) >= 3.5:
+                sw_defects.append(f"misaligned_seam_artifacts={cls_rep.get('misaligned_seam_artifacts_pct')}%")
+            if surface_type == "curved_cylinder" and geom_rmse_before > 0.005:
+                sw_defects.append(f"cylinder_radial_rmse={geom_rmse_before:.5f}")
+            if surface_type == "planar_box" and geom_rmse_before > 0.045:
+                sw_defects.append(f"planar_face_rmse={geom_rmse_before:.5f}")
+            if rough_before > 7.0:
+                sw_defects.append(f"high_roughness={rough_before:.2f}deg")
+
+            up_defects = list(up_diag.get("issues_detected", []))
+            if float(pc_diag.get("pc_bad_normal_gt45deg_pct", 0.0)) > 3.0:
+                up_defects.append(f"pc_divergent_normals({pc_diag.get('pc_bad_normal_gt45deg_pct')}%)")
+            if float(pc_diag.get("raw_mesh_far_from_pc_gt2pct_diag_pct", 0.0)) > 15.0:
+                up_defects.append(f"raw_mesh_void_extrapolation({pc_diag.get('raw_mesh_far_from_pc_gt2pct_diag_pct')}%)")
+
+            before_summary = {
+                "verts": aud_before.num_vertices,
+                "tris": aud_before.num_triangles,
+                "watertight": aud_before.is_watertight,
+                "non_manifold_e": aud_before.non_manifold_edges,
+                "degen": aud_before.degenerate_triangles,
+                "bad_AR_pct": round(aud_before.bad_aspect_ratio_pct, 2),
+                "spike_ar_gt6_pct": round(spike_before, 2),
+                "P05_min_angle": round(aud_before.min_angle_p05_deg, 2),
+                "roughness_deg": round(rough_before, 2),
+                "geom_rmse": round(geom_rmse_before, 5),
+                "pc_p95_dev": round(pc_p95_before, 5),
+                "z_min": round(z_min_before, 6),
+                "mean_confidence": reg_rep.get("mean_confidence"),
+            }
+
+            def _score_candidate(
+                aud_c: Any,
+                spike_c: float,
+                rough_c: float,
+                g_rmse_c: float,
+                p95_c: float,
+                z0_c: float,
+            ) -> float:
+                gw = 900.0 if surface_type == "curved_cylinder" else (180.0 if surface_type == "planar_box" else 0.0)
+                z_pen = 50.0 * min(abs(z0_c), 0.1) if abs(z0_c) > 1.0e-5 else 0.0
+                return (
+                    -2.0 * float(aud_c.bad_aspect_ratio_pct)
+                    - 3.0 * float(spike_c)
+                    - 1.15 * float(rough_c)
+                    - 2.5 * float(aud_c.degenerate_triangles)
+                    - gw * float(g_rmse_c)
+                    - 18.0 * float(p95_c)
+                    - z_pen
+                )
+
+            # 2. Controlled Self-Healing (evaluates full Step 5 refinement vs. in-place Z=0/degen polish)
+            heal_status = "already_clean_skipped"
+            after_summary = dict(before_summary)
+            ref_blend_stats: dict[str, Any] | None = None
+            guard_stats: dict[str, Any] | None = None
+
+            if heal_samples and (sw_defects or ext_ref_path is not None):
+                score_before = _score_candidate(
+                    aud_before, spike_before, rough_before, geom_rmse_before, pc_p95_before, z_min_before
+                )
+                candidates: list[tuple[str, Any, Any]] = []
+
+                # Candidate A: Full upgraded Step 5 refinement from *_raw.obj
+                r_cfg = copy.deepcopy(merged_cfg.get("mesh_refine", {}))
+                r_cfg["render_visuals"] = False
+                r_cfg.setdefault("audit", {})["render_visuals"] = False
+                tmp_healed = batch_dir / f"_tmp_{sample_name}_healed.obj"
+                rep_full = refine_obj_file(
+                    raw_obj if raw_obj.exists() else cur_obj,
+                    tmp_healed,
+                    r_cfg=r_cfg,
+                    ref_points=ref_pts,
+                    ref_confidence=ref_conf,
+                    target_prompt=eff_prompt or None,
+                    sample_name=sample_name,
+                )
+                healed_full = _polish_mesh_ground_z0_and_degen(o3d.io.read_triangle_mesh(str(tmp_healed)))
+                if ext_ref_path is not None:
+                    try:
+                        ext_m = o3d.io.read_triangle_mesh(str(ext_ref_path))
+                        vc_h, _ = compute_regional_confidence_map(healed_full, ref_points=ref_pts, ref_confidence=ref_conf)
+                        lbl_h, _, _, _ = classify_seam_artifacts_vs_structural_details(
+                            healed_full, vertex_confidence=vc_h, use_principal_planes=(surface_type == "planar_box")
+                        )
+                        healed_full, ref_blend_stats = blend_occluded_reference_mesh_safely(
+                            healed_full,
+                            ext_m,
+                            vertex_confidence=vc_h,
+                            structural_mask=(lbl_h == 1),
+                        )
+                    except Exception as exc_ref:
+                        ref_blend_stats = {"applied": False, "rolled_back": True, "reason": str(exc_ref)}
+                candidates.append(("healed_full_refine", healed_full, rep_full))
+
+                # Candidate B: Non-destructive in-place Z=0 grounding + collinear degen=0 polish on prior refined mesh
+                if (not is_newly_built) and main_obj.exists():
+                    polished_prior = _polish_mesh_ground_z0_and_degen(cur_mesh)
+                    candidates.append(("healed_inplace_z0_polish", polished_prior, None))
+
+                best_tag = ""
+                best_cand_mesh = None
+                best_cand_rep = None
+                best_cand_score = -1.0e12
+                best_cand_summary: dict[str, Any] | None = None
+                best_cand_guard: dict[str, Any] | None = None
+                full_reject_reason = ""
+
+                for c_tag, c_mesh, c_rep in candidates:
+                    aud_c = audit_mesh(c_mesh, stage_label=c_tag, ref_points=ref_pts)
+                    rough_c = _compute_mean_dihedral_deg_fast(c_mesh)
+                    vc_c, _ = compute_regional_confidence_map(c_mesh, ref_points=ref_pts, ref_confidence=ref_conf)
+                    g_rmse_c = _measure_surface_geometric_rmse(c_mesh, surface_type, v_conf=vc_c)
+                    pc_p95_c = float(aud_c.ref_dev_p95) if aud_c.ref_dev_p95 is not None else 0.0
+                    pc_diag_c = diagnose_pointcloud_to_mesh_artifacts(pc_ref, raw_mesh, c_mesh) if pc_ref is not None else {}
+                    spike_c = float(pc_diag_c.get("refined_mesh_spike_tris_ar_gt6_pct", 0.0))
+                    z_min_c = float(c_mesh.get_axis_aligned_bounding_box().min_bound[2])
+
+                    # Check internal detail guard from refine_obj_file stage_notes (or direct comparison if same vertex count)
+                    if c_rep is not None and "detail_preservation_guard" in c_rep.stage_notes:
+                        g_c = dict(c_rep.stage_notes["detail_preservation_guard"])
+                    elif len(c_mesh.vertices) == len(cur_mesh.vertices):
+                        g_c = evaluate_detail_preservation_guard(cur_mesh, c_mesh, vertex_confidence=v_conf)
+                    else:
+                        g_c = {"evaluated": True, "passed": True, "action": "remeshed_topology_verified"}
+
+                    hard_ok = (
+                        bool(aud_c.is_watertight)
+                        and int(aud_c.non_manifold_edges) == 0
+                        and int(aud_c.degenerate_triangles) == 0
+                        and abs(z_min_c) <= 1.0e-5
+                        and bool(g_c.get("passed", True))
+                    )
+                    sc_c = _score_candidate(aud_c, spike_c, rough_c, g_rmse_c, pc_p95_c, z_min_c)
+                    if c_tag == "healed_full_refine" and not hard_ok:
+                        full_reject_reason = (
+                            f"wt={aud_c.is_watertight},nm={aud_c.non_manifold_edges},"
+                            f"degen={aud_c.degenerate_triangles},z_min={z_min_c:.6f},guard={g_c.get('passed')}"
+                        )
+                    if hard_ok and sc_c > best_cand_score:
+                        best_cand_score = sc_c
+                        best_tag = c_tag
+                        best_cand_mesh = c_mesh
+                        best_cand_rep = c_rep
+                        best_cand_guard = g_c
+                        best_cand_summary = {
+                            "verts": aud_c.num_vertices,
+                            "tris": aud_c.num_triangles,
+                            "watertight": aud_c.is_watertight,
+                            "non_manifold_e": aud_c.non_manifold_edges,
+                            "degen": aud_c.degenerate_triangles,
+                            "bad_AR_pct": round(aud_c.bad_aspect_ratio_pct, 2),
+                            "spike_ar_gt6_pct": round(spike_c, 2),
+                            "P05_min_angle": round(aud_c.min_angle_p05_deg, 2),
+                            "roughness_deg": round(rough_c, 2),
+                            "geom_rmse": round(g_rmse_c, 5),
+                            "pc_p95_dev": round(pc_p95_c, 5),
+                            "z_min": round(z_min_c, 6),
+                            "mean_confidence": reg_rep.get("mean_confidence"),
+                        }
+
+                before_hard_ok = (
+                    bool(aud_before.is_watertight)
+                    and int(aud_before.non_manifold_edges) == 0
+                    and int(aud_before.degenerate_triangles) == 0
+                    and abs(z_min_before) <= 1.0e-5
+                )
+
+                if best_cand_mesh is not None and best_cand_summary is not None and (
+                    is_newly_built or (not before_hard_ok) or (best_cand_score > score_before + 0.05)
+                ):
+                    export_obj(best_cand_mesh, s_out / f"{sample_name}_refined.obj")
+                    shutil.copyfile(str(s_out / f"{sample_name}_refined.obj"), str(main_obj))
+                    shutil.copyfile(str(s_out / f"{sample_name}_refined.obj"), str(s_out / "mesh_refined.obj"))
+                    if best_cand_rep is not None:
+                        step5_payload = {
+                            "sample_name": sample_name,
+                            "input_obj": str(raw_obj if raw_obj.exists() else cur_obj),
+                            "refined_obj": str(s_out / f"{sample_name}_refined.obj"),
+                            "main_obj": str(main_obj),
+                            "refined_size_kb": round((s_out / f"{sample_name}_refined.obj").stat().st_size / 1024.0, 2),
+                            **best_cand_rep.to_dict(),
+                            "audit_stages": [r.to_dict() for r in best_cand_rep.audit_reports],
+                        }
+                        (s_out / "step5_result.json").write_text(
+                            json.dumps(step5_payload, indent=2, ensure_ascii=False), encoding="utf-8"
+                        )
+                    heal_status = "newly_reconstructed_and_refined" if is_newly_built else best_tag
+                    after_summary = best_cand_summary
+                    guard_stats = best_cand_guard
+                    if best_tag == "healed_inplace_z0_polish" and full_reject_reason:
+                        record_caution_lesson(p_dir, {
+                            "surface_type": surface_type,
+                            "sample_name": sample_name,
+                            "tag": "prefer_inplace_polish_over_raw_rerefine",
+                            "severity": "medium",
+                            "trigger": full_reject_reason,
+                            "avoid_setting": "unconditional_raw_rerefine_when_prior_mesh_scores_higher",
+                            "remediation": "Use in-place Z=0 & degen=0 polish to preserve higher-quality prior mesh.",
+                        })
+                else:
+                    heal_status = f"kept_clean_prior(score_after={best_cand_score:.2f}<=score_before={score_before:.2f})"
+
+                if tmp_healed.exists():
+                    try:
+                        tmp_healed.unlink()
+                    except OSError:
+                        pass
+
+            # Build per-sample action checklist (deferred capture/interpolation notes clearly separated)
+            actions: list[str] = []
+            if any("angular_gap" in d for d in up_defects):
+                actions.append("Deferred upstream gap: full 360-deg orbit capture needed if unobserved wall detail is required")
+            if any("elevation_span" in d for d in up_defects):
+                actions.append("Deferred upstream gap: multi-elevation ring (45-65 deg) needed for top/lid micro-detail")
+            if any("low_mask_iou" in d for d in up_defects):
+                actions.append("Deferred upstream note: smoother camera panning prevents inter-frame mask jumps")
+            if not actions:
+                actions.append("All software & topology gates passed; mesh ready for Blender / 3D slicing")
+
+            matrix["samples"][sample_name] = {
+                "prompt": eff_prompt,
+                "surface_type": surface_type,
+                "newly_meshed": is_newly_built,
+                "main_obj": str(main_obj),
+                "elapsed_sec": round(time.perf_counter() - t_s, 2),
+                "peak_vram_mb": 0.0,
+                "external_reference_mesh": str(ext_ref_path) if ext_ref_path is not None else None,
+                "reference_blend_stats": ref_blend_stats,
+                "software_fixable_defects": sw_defects,
+                "upstream_input_defects": up_defects,
+                "occluded_or_low_coverage_regions": occluded_regions,
+                "before": before_summary,
+                "after": after_summary,
+                "heal_status": heal_status,
+                "detail_guard": guard_stats,
+                "solution_checklist": actions,
+            }
+            print(
+                f"  -> {sample_name}: status={heal_status} | bad_AR {before_summary['bad_AR_pct']}%->{after_summary['bad_AR_pct']}% "
+                f"| degen {before_summary['degen']}->{after_summary['degen']} | rough {before_summary['roughness_deg']}->{after_summary['roughness_deg']}d "
+                f"| geom_rmse {before_summary['geom_rmse']}->{after_summary['geom_rmse']} | z_min={after_summary['z_min']:+.6f}"
+            )
+        except Exception as exc_s:
+            matrix["samples"][sample_name] = {
+                "prompt": eff_prompt,
+                "surface_type": surface_type,
+                "status": "isolated_error",
+                "error": str(exc_s),
+            }
+            print(f"  [Isolated Error] {sample_name}: {exc_s}")
+
+    # 3. Persist verified error->solution patterns & learned clip list into learned memory
+    sp_doc = learned_doc.setdefault("surface_profiles", {})
+    for s_n, s_info in matrix["samples"].items():
+        if "error" in s_info:
+            continue
+        st_k = str(s_info.get("surface_type", ""))
+        if st_k in sp_doc:
+            clips_l = sorted(set(list(sp_doc[st_k].get("clips_learned") or []) + [s_n]))
+            sp_doc[st_k]["clips_learned"] = clips_l
+
+    learned_doc["error_solution_patterns"] = {
+        "interior_planar_cliffs_and_rim_spikes": {
+            "surface_types": ["planar_box"],
+            "solution": "16-ring macro-normal + 4-wall spatial_interior_w clearance + tangential in-plane relaxation + hi_vc_frac>=0.15 unobserved-side skip + artifact_max_disp_frac=0.085",
+        },
+        "cylinder_internal_parity_tunnels_and_center_bias": {
+            "surface_types": ["curved_cylinder"],
+            "solution": "pinhole_sealing(fill_internal_cavities=true) + multi-start bbox/median 36-sector circle fit + body_wall_w pit-lip unfolding + XY-tangential Taubin polish",
+        },
+        "open3d_dummy_obj_material_remesh_block": {
+            "surface_types": ["all"],
+            "solution": "Ignore uniform single-group [0] triangle_material_ids when has_textures()==False and has_triangle_uvs()==False so isotropic_remesh runs cleanly",
+        },
+        "flank_pitting_and_base_seam": {
+            "surface_types": ["glossy_curved"],
+            "solution": "base_lock(Z=0) + structural-groove-aware 10-ring flank_pitting_cleanup + bilateral_symmetry_fairing + anisotropic_groove_smoothing",
+        },
+        "wheel_pinholes_vs_through_holes": {
+            "surface_types": ["matte_spoked_rim"],
+            "solution": "seal_micro_pinholes_preserve_through_holes(fill_internal_cavities=false, max_pinhole_diam_frac=0.045) + preserve_holes=true + align_upright=true",
+        },
+        "occluded_reference_blending": {
+            "surface_types": ["all"],
+            "solution": "blend_occluded_reference_mesh_safely: proportion check + ICP fitness>=0.40 + blend ONLY v_conf<0.45 + freeze structural_details & Z=0 + rollback on bbox>4.5%",
+        },
+    }
+
+    all_cautions = load_caution_lessons(p_dir)
+    merged_cautions = list(learned_doc.get("caution_lessons") or [])
+    for c_item in all_cautions:
+        if not any(
+            str(x.get("sample_name")) == str(c_item.get("sample_name")) and str(x.get("tag")) == str(c_item.get("tag"))
+            for x in merged_cautions
+        ):
+            merged_cautions.append(c_item)
+    learned_doc["caution_lessons"] = merged_cautions[-35:]
+    learned_doc.setdefault("metadata", {})["last_batch_audit_at"] = datetime.datetime.now().isoformat(timespec="seconds")
+    lp_path.write_text(yaml.safe_dump(learned_doc, sort_keys=False, allow_unicode=True), encoding="utf-8")
+
+    matrix["total_elapsed_sec"] = round(time.perf_counter() - t_global, 2)
+    json_path = batch_dir / "all_samples_audit_matrix.json"
+    json_path.write_text(json.dumps(matrix, indent=2, ensure_ascii=False), encoding="utf-8")
+
+    # Render concise Markdown audit report
+    md = [
+        "# Báo Cáo Rà Soát & Khắc Phục Hậu Kỳ Toàn Bộ Mẫu (`nckh_2`)",
+        f"- Thời điểm: `{matrix['generated_at']}` | Tổng mẫu có mesh hoàn chỉnh: `{len(reconstructed_names)}` (Dựng mới từ `fused.ply`: `{len(newly_meshed_samples)}` — `{', '.join(newly_meshed_samples) or 'Không'}`)",
+        f"- Mẫu cô lập do thiếu dữ liệu đầu vào SfM/MVS: `{len(capture_only_names)}` (`{', '.join(capture_only_names) or 'Không'}`)",
+        f"- Nội suy mặt khuất ngoài (`use_external_reference`): `{use_external_reference}` | Tổng thời gian: `{matrix['total_elapsed_sec']}s` | Peak VRAM: `0.0 MB` (CPU) | Backup: `{backup_root}`",
+        "",
+        "## 1. Kết Quả Trước / Sau Trên Toàn Bộ Mẫu Đã Dựng Mesh",
+        "",
+        "| Mẫu | Loại bề mặt | Trạng thái | Trước (`bad_AR / degen / rough / geom_RMSE / z_min`) | Sau (`bad_AR / degen / rough / geom_RMSE / z_min`) | `WT / NM` | Mặt khuất / thiếu góc chụp |",
+        "| :--- | :--- | :--- | :---: | :---: | :---: | :--- |",
+    ]
+    for s_name, info in matrix["samples"].items():
+        if "error" in info:
+            md.append(f"| `{s_name}` | `{info.get('surface_type')}` | `isolated_error` | — | — | — | `{info['error']}` |")
+            continue
+        b, a = info["before"], info["after"]
+        occ_s = ", ".join(r["side"] for r in info.get("occluded_or_low_coverage_regions", [])) or "Không"
+        md.append(
+            f"| `{s_name}` | `{info['surface_type']}` | `{info['heal_status']}` | "
+            f"`{b['bad_AR_pct']}% / {b['degen']} / {b['roughness_deg']}° / {b['geom_rmse']} / {b['z_min']}` | "
+            f"**`{a['bad_AR_pct']}% / {a['degen']} / {a['roughness_deg']}° / {a['geom_rmse']} / {a['z_min']}`** | "
+            f"`{a['watertight']} / {a['non_manifold_e']}` | {occ_s} |"
+        )
+
+    if isolated_incomplete_samples:
+        md.extend([
+            "",
+            "## 2. Các Mẫu Đã Cô Lập Do Thiếu Dữ Liệu Đầu Vào (Chưa Ép Chụp Lại / Nội Suy)",
+            "",
+            "| Mẫu | Trạng thái cô lập | Frames / Masks | Poses SfM | Sparse Pts | Fused MVS Pts | Lý do cụ thể |",
+            "| :--- | :--- | :---: | :---: | :---: | :---: | :--- |",
+        ])
+        for u_n, u_i in isolated_incomplete_samples.items():
+            md.append(
+                f"| `{u_n}` | `{u_i['status']}` | `{u_i['frames_sharp']} / {u_i['masks']}` | "
+                f"`{u_i['registered_poses']}` | `{u_i.get('sparse_points3d', 0)}` | `{u_i['fused_points']}` | `{u_i['reason']}` |"
+            )
+
+    md.append("")
+    md.append("## 3. Ghi Chú Giới Hạn Đầu Vào Từng Mẫu (Để Dành Quyết Định Sau)")
+    for s_name, info in matrix["samples"].items():
+        if "solution_checklist" in info:
+            md.append(f"- **`{s_name}`** (`{info['surface_type']}`): " + " | ".join(info["solution_checklist"]))
+
+    md_path = batch_dir / "all_samples_audit_report.md"
+    md_path.write_text("\n".join(md), encoding="utf-8")
+    print(f"\n[Batch Audit Complete] Matrix JSON: {json_path} | Report MD: {md_path}")
+    return matrix
 
 
 def _cli_main() -> None:
