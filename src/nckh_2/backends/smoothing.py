@@ -1997,45 +1997,46 @@ def pre_smooth_trim_lumps_and_pits(
             flat_k = v_rel[:, 0] * (dims[1] * dims[2]) + v_rel[:, 1] * dims[2] + v_rel[:, 2]
             _, inv_k, counts_k = np.unique(flat_k, return_inverse=True, return_counts=True)
             n_bins = len(counts_k)
-            c_pts = np.zeros((n_bins, 3), dtype=np.float64)
-            c_nrm = np.zeros((n_bins, 3), dtype=np.float64)
-            np.add.at(c_pts, inv_k, u_pts)
-            np.add.at(c_nrm, inv_k, u_nrm)
-            c_pts /= counts_k[:, None]
-            c_nrm = np.divide(c_nrm, np.maximum(np.linalg.norm(c_nrm, axis=1, keepdims=True), 1.0e-12))
+            if n_bins >= 8:
+                c_pts = np.zeros((n_bins, 3), dtype=np.float64)
+                c_nrm = np.zeros((n_bins, 3), dtype=np.float64)
+                np.add.at(c_pts, inv_k, u_pts)
+                np.add.at(c_nrm, inv_k, u_nrm)
+                c_pts /= counts_k[:, None]
+                c_nrm = np.divide(c_nrm, np.maximum(np.linalg.norm(c_nrm, axis=1, keepdims=True), 1.0e-12))
 
-            # Smooth coarse anchors iteratively using physical Gaussian weights (sigma = 0.055*diag)
-            # with outward-biased P70 elevation preference to bridge inward craters flush with the shell.
-            tree_c = _cKDTree(c_pts)
-            sigma_p = 0.055 * diag
-            k_nbr = min(28, max(8, n_bins - 1))
-            d_c, idx_c = tree_c.query(c_pts, k=k_nbr)
-            # Precompute normal-similarity * Gaussian spatial weights
-            n_dot_c = np.einsum("ij,ikj->ik", c_nrm, c_nrm[idx_c])
-            w_c = np.exp(-0.5 * (d_c / sigma_p) ** 2) * np.clip(n_dot_c, 0.0, 1.0) ** 2
-            w_c_sum = np.maximum(w_c.sum(axis=1, keepdims=True), 1.0e-12)
-            w_c_norm = w_c / w_c_sum
+                # Smooth coarse anchors iteratively using physical Gaussian weights (sigma = 0.055*diag)
+                # with outward-biased P70 elevation preference to bridge inward craters flush with the shell.
+                tree_c = _cKDTree(c_pts)
+                sigma_p = 0.055 * diag
+                k_nbr = min(28, n_bins)
+                d_c, idx_c = tree_c.query(c_pts, k=k_nbr)
+                # Precompute normal-similarity * Gaussian spatial weights
+                n_dot_c = np.einsum("ij,ikj->ik", c_nrm, c_nrm[idx_c])
+                w_c = np.exp(-0.5 * (d_c / sigma_p) ** 2) * np.clip(n_dot_c, 0.0, 1.0) ** 2
+                w_c_sum = np.maximum(w_c.sum(axis=1, keepdims=True), 1.0e-12)
+                w_c_norm = w_c / w_c_sum
 
-            c_smooth = c_pts.copy()
-            for _ in range(4):
-                c_avg = np.einsum("ik,ikj->ij", w_c_norm, c_smooth[idx_c])
-                # Outward-biased crater bridging: pull inward pits up toward the local smooth shell
-                s_c = np.einsum("ij,ij->i", c_avg - c_smooth, c_nrm)
-                c_smooth = c_smooth + np.where(s_c[:, None] > 0.0, 0.92, 0.55) * (c_avg - c_smooth)
+                c_smooth = c_pts.copy()
+                for _ in range(4):
+                    c_avg = np.einsum("ik,ikj->ij", w_c_norm, c_smooth[idx_c])
+                    # Outward-biased crater bridging: pull inward pits up toward the local smooth shell
+                    s_c = np.einsum("ij,ij->i", c_avg - c_smooth, c_nrm)
+                    c_smooth = c_smooth + np.where(s_c[:, None] > 0.0, 0.92, 0.55) * (c_avg - c_smooth)
 
-            # Query smooth physical dome back onto all upper-shell vertices via k=6 Gaussian interpolation
-            tree_s = _cKDTree(c_pts)
-            d_u, idx_u = tree_s.query(u_pts, k=min(8, n_bins))
-            n_dot_u = np.einsum("ij,ikj->ik", u_nrm, c_nrm[idx_u])
-            w_u = np.exp(-0.5 * (d_u / (0.040 * diag)) ** 2) * np.clip(n_dot_u, 0.05, 1.0) ** 2
-            w_u /= np.maximum(w_u.sum(axis=1, keepdims=True), 1.0e-12)
-            v_dome_u = np.einsum("ik,ikj->ij", w_u, c_smooth[idx_u])
-            # Project onto local tangent plane of smooth dome along n_env so XY silhouette doesn't shrink
-            dome_shift = np.einsum("ij,ij->i", v_dome_u - u_pts, u_nrm)
-            v_env[u_idx] = u_pts + dome_shift[:, None] * u_nrm
-            # Smooth transition between upper dome and lower skirt
-            for _ in range(4):
-                v_env = W @ v_env
+                # Query smooth physical dome back onto all upper-shell vertices via k=8 Gaussian interpolation
+                tree_s = _cKDTree(c_pts)
+                d_u, idx_u = tree_s.query(u_pts, k=min(8, n_bins))
+                n_dot_u = np.einsum("ij,ikj->ik", u_nrm, c_nrm[idx_u])
+                w_u = np.exp(-0.5 * (d_u / (0.040 * diag)) ** 2) * np.clip(n_dot_u, 0.05, 1.0) ** 2
+                w_u /= np.maximum(w_u.sum(axis=1, keepdims=True), 1.0e-12)
+                v_dome_u = np.einsum("ik,ikj->ij", w_u, c_smooth[idx_u])
+                # Project onto local tangent plane of smooth dome along n_env so XY silhouette doesn't shrink
+                dome_shift = np.einsum("ij,ij->i", v_dome_u - u_pts, u_nrm)
+                v_env[u_idx] = u_pts + dome_shift[:, None] * u_nrm
+                # Smooth transition between upper dome and lower skirt
+                for _ in range(4):
+                    v_env = W @ v_env
 
     s_dev_fine = np.einsum("ij,ij->i", verts - v_env_fine, n_env)
     diff_env = verts - v_env
