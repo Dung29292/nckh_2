@@ -39,6 +39,30 @@ class DepthFusionStats:
     elapsed_sec: float = 0.0
 
 
+def detect_specular_glare_mask(
+    image_bgr: np.ndarray,
+    obj_mask: np.ndarray | None = None,
+    v_thresh: int = 240,
+    s_thresh: int = 22,
+    dilate_px: int = 2,
+) -> np.ndarray:
+    """Detect saturated specular highlight / glare pixels on glossy plastic/metal surfaces.
+
+    Returns a boolean mask ``(H, W)`` where ``True`` marks overexposed low-saturation glare
+    highlights that corrupt stereo matching and monocular depth estimation.
+    """
+    if image_bgr is None or image_bgr.ndim != 3 or image_bgr.shape[2] < 3:
+        return np.zeros((0, 0), dtype=bool)
+    hsv = cv2.cvtColor(image_bgr, cv2.COLOR_BGR2HSV)
+    glare = (hsv[:, :, 2] >= int(v_thresh)) & (hsv[:, :, 1] <= int(s_thresh))
+    if int(dilate_px) > 0 and np.any(glare):
+        k = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (2 * int(dilate_px) + 1, 2 * int(dilate_px) + 1))
+        glare = cv2.dilate(glare.astype(np.uint8), k) > 0
+    if obj_mask is not None and obj_mask.shape[:2] == glare.shape[:2]:
+        glare &= np.asarray(obj_mask, dtype=bool)
+    return glare
+
+
 def fit_robust_disparity_scale_shift(
     d_rel: np.ndarray,
     d_true: np.ndarray,
@@ -440,6 +464,15 @@ def fuse_aligned_depth_voids(
             mvs_radius_px=mvs_radius_px,
             max_grad_rel=max_grad_rel,
         )
+        if bool(d_cfg.get("glare_mask_enable", True)):
+            glare_m = detect_specular_glare_mask(
+                cv2.cvtColor(av.rgb_u8, cv2.COLOR_RGB2BGR),
+                obj_mask=av.mask_bool,
+                v_thresh=int(d_cfg.get("glare_v_threshold", 240)),
+                s_thresh=int(d_cfg.get("glare_s_threshold", 22)),
+            )
+            if glare_m.shape[:2] == void_mask.shape[:2]:
+                void_mask &= ~glare_m
         vv_all, uu_all = np.nonzero(void_mask)
         if len(vv_all) == 0:
             continue

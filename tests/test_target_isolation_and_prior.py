@@ -1117,6 +1117,99 @@ class TestCumulativeSelfTrainingMemory(unittest.TestCase):
         self.assertGreater(float(np.mean(vt[pit, 2])), z_pit_b + 0.005)
         np.testing.assert_allclose(vt[base_mask], base_coords, atol=1e-9)
 
+    def test_auto_symmetry_discovery_detects_box_and_skips_asymmetric(self) -> None:
+        from nckh_2.pipeline.mesh_export import discover_object_symmetries
+
+        box = o3d.geometry.TriangleMesh.create_box(2.0, 1.0, 0.8)
+        pts_box = np.asarray(box.sample_points_uniformly(4000).points, dtype=np.float64)
+        diag_b = float(np.linalg.norm(pts_box.max(0) - pts_box.min(0)))
+        res_b = discover_object_symmetries(pts_box, diag=diag_b, min_overlap=0.82)
+        self.assertIn(0, res_b["verified_mirrors"])
+        self.assertIn(1, res_b["verified_mirrors"])
+
+        # Asymmetric L-shape: add a large side block on +X/+Y corner only
+        b1 = o3d.geometry.TriangleMesh.create_box(2.0, 0.6, 0.8)
+        b2 = o3d.geometry.TriangleMesh.create_box(0.6, 1.4, 0.8)
+        b2.translate([1.4, 0.6, 0.0])
+        pts_asym = np.vstack([
+            np.asarray(b1.sample_points_uniformly(2000).points, dtype=np.float64),
+            np.asarray(b2.sample_points_uniformly(2000).points, dtype=np.float64),
+        ])
+        diag_a = float(np.linalg.norm(pts_asym.max(0) - pts_asym.min(0)))
+        res_a = discover_object_symmetries(pts_asym, diag=diag_a, min_overlap=0.82)
+        self.assertEqual(res_a["verified_mirrors"], [])
+
+    def test_planar_intersection_edge_sharpening_straightens_ragged_box_rim(self) -> None:
+        from nckh_2.backends.features import classify_surface_curvature_zones
+        from nckh_2.backends.smoothing import (
+            lock_and_ground_flat_base,
+            sharpen_planar_intersection_edges,
+        )
+
+        box = o3d.geometry.TriangleMesh.create_box(2.0, 1.0, 0.8).subdivide_midpoint(3)
+        v = np.asarray(box.vertices, dtype=np.float64).copy()
+        rng = np.random.default_rng(7)
+        top_rim = (v[:, 2] > 0.76) & ((v[:, 0] < 0.04) | (v[:, 0] > 1.96))
+        v[top_rim, 2] += rng.uniform(-0.035, 0.035, int(np.sum(top_rim)))
+        box.vertices = o3d.utility.Vector3dVector(v)
+        box.compute_triangle_normals()
+        box.compute_vertex_normals()
+
+        _, curv_stats = classify_surface_curvature_zones(box)
+        self.assertGreater(curv_stats["planar_pct"], 30.0)
+
+        grounded, base_mask, base_coords, _ = lock_and_ground_flat_base(box, align_z0=True)
+        vg = np.asarray(grounded.vertices, dtype=np.float64)
+        rim_std_before = float(np.std(vg[top_rim, 2]))
+        sharp, stats = sharpen_planar_intersection_edges(grounded, lock_flat_base_mask=base_mask)
+        self.assertTrue(stats["applied"])
+        self.assertGreaterEqual(stats["edges_sharpened"], 4)
+        self.assertLessEqual(stats["bbox_dev_pct"], 2.5)
+        vs = np.asarray(sharp.vertices, dtype=np.float64)
+        self.assertLess(float(np.std(vs[top_rim, 2])), rim_std_before)
+        np.testing.assert_allclose(vs[base_mask], base_coords, atol=1e-9)
+
+    def test_specular_glare_mask_flags_saturated_highlights(self) -> None:
+        from nckh_2.backends.depth_fusion import detect_specular_glare_mask
+
+        img = np.full((64, 64, 3), (40, 120, 200), dtype=np.uint8)  # saturated colored background
+        img[20:32, 20:32] = (252, 250, 255)  # overexposed white glare patch
+        fg = np.ones((64, 64), dtype=bool)
+        glare = detect_specular_glare_mask(img, obj_mask=fg, v_thresh=240, s_thresh=22, dilate_px=0)
+        self.assertTrue(bool(np.all(glare[20:32, 20:32])))
+        self.assertFalse(bool(np.any(glare[:10, :10])))
+
+    def test_viewing_sphere_feedback_reports_missing_azimuth_elevation(self) -> None:
+        import types
+        from nckh_2.pipeline.mesh_export import compute_viewing_sphere_coverage
+
+        # Partial 90-deg arc at single elevation -> max gap ~270 deg > 180 deg -> isolated
+        recs = []
+        for ang in np.linspace(0.0, 90.0, 12):
+            rad = np.radians(ang)
+            c = np.array([2.0 * np.cos(rad), 2.0 * np.sin(rad), 0.3], dtype=np.float64)
+            recs.append(types.SimpleNamespace(center=c, up=np.array([0.0, 0.0, 1.0]), view_dir=-(c / np.linalg.norm(c)), R=np.eye(3)))
+        cov = compute_viewing_sphere_coverage(recs, max_allowed_gap_deg=180.0)
+        self.assertFalse(cov["passed"])
+        self.assertTrue(cov["isolated"])
+        self.assertGreater(cov["max_angular_gap_deg"], 200.0)
+        self.assertGreater(len(cov["missing_sectors"]), 5)
+
+    def test_6view_visual_metric_gate_outputs_png_and_displacement(self) -> None:
+        from nckh_2.evaluation.mesh_audit import render_6view_before_after_sheet
+
+        m0 = o3d.geometry.TriangleMesh.create_box(1.0, 0.8, 0.6).subdivide_midpoint(1)
+        m1 = o3d.geometry.TriangleMesh(m0)
+        v1 = np.asarray(m1.vertices, dtype=np.float64).copy()
+        v1[v1[:, 2] > 0.55, 2] += 0.04
+        m1.vertices = o3d.utility.Vector3dVector(v1)
+        with tempfile.TemporaryDirectory() as td:
+            out_png = Path(td) / "sheet.png"
+            res = render_6view_before_after_sheet(m0, m1, out_png, title="Unit Test Sheet")
+            self.assertTrue(out_png.exists())
+            self.assertGreater(out_png.stat().st_size, 5000)
+            self.assertGreater(res["max_disp_pct_diag"], 2.0)
+
 
 if __name__ == "__main__":
     unittest.main()

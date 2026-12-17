@@ -700,3 +700,64 @@ def evaluate_feature_preservation(
         "sharp_edge_preservation_error_p95": sharp_err_p95,
         "feature_preservation_ratio": feat_ratio,
     }
+
+
+def classify_surface_curvature_zones(
+    mesh: o3d.geometry.TriangleMesh,
+    planar_curv_thr: float = 0.06,
+    cylindrical_aniso_ratio: float = 2.8,
+) -> tuple[np.ndarray, dict[str, Any]]:
+    """Classify mesh vertices into surface curvature zones using local normal variation eigenvalues.
+
+    Labels:
+      - ``0`` (``planar``): both principal normal-variation curvatures < ``planar_curv_thr``
+      - ``1`` (``cylindrical``): strongly anisotropic single-axis curvature (k_max / k_min >= ``cylindrical_aniso_ratio``)
+      - ``2`` (``freeform``): isotropic/doubly-curved organic surface
+    """
+    from scipy import sparse
+
+    n_v = len(mesh.vertices)
+    tris = np.asarray(mesh.triangles, dtype=np.int32)
+    if n_v < 20 or len(tris) < 10:
+        return np.zeros(n_v, dtype=np.int32), {"planar_pct": 100.0, "cylindrical_pct": 0.0, "freeform_pct": 0.0}
+
+    m = o3d.geometry.TriangleMesh(mesh)
+    m.compute_vertex_normals()
+    vn = np.asarray(m.vertex_normals, dtype=np.float64)
+    vn = np.divide(vn, np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1.0e-12))
+
+    edges = np.vstack([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]])
+    rows = np.concatenate([edges[:, 0], edges[:, 1]])
+    cols = np.concatenate([edges[:, 1], edges[:, 0]])
+    adj = sparse.csr_matrix((np.ones(len(rows), dtype=np.float64), (rows, cols)), shape=(n_v, n_v))
+    adj.sum_duplicates()
+    adj.data[:] = 1.0
+    deg = np.asarray(adj.sum(axis=1)).ravel()
+    W = sparse.diags(np.where(deg > 0, 1.0 / np.maximum(deg, 1.0), 0.0)) @ adj
+
+    # 1-ring local normal mean & second-moment matrix per vertex (fast vectorized proxy for k1, k2)
+    mean_n = W @ vn
+    # Compute 3x3 normal covariance Cov_i = E[n n^T] - E[n]E[n]^T vectorized
+    cov = np.zeros((n_v, 3, 3), dtype=np.float64)
+    for a in range(3):
+        for b in range(a, 3):
+            c_ab = (W @ (vn[:, a] * vn[:, b])) - mean_n[:, a] * mean_n[:, b]
+            cov[:, a, b] = c_ab
+            if a != b:
+                cov[:, b, a] = c_ab
+
+    eigvals = np.linalg.eigvalsh(cov)  # ascending: [e0 (along normal ~ 0), e1 (k_min^2), e2 (k_max^2)]
+    k_min = np.sqrt(np.maximum(eigvals[:, 1], 0.0))
+    k_max = np.sqrt(np.maximum(eigvals[:, 2], 0.0))
+
+    labels = np.full(n_v, 2, dtype=np.int32)  # default freeform
+    is_planar = k_max < float(planar_curv_thr)
+    is_cyl = (~is_planar) & (k_max >= float(cylindrical_aniso_ratio) * np.maximum(k_min, 1.0e-5))
+    labels[is_planar] = 0
+    labels[is_cyl] = 1
+
+    return labels, {
+        "planar_pct": round(float(np.mean(labels == 0) * 100.0), 2),
+        "cylindrical_pct": round(float(np.mean(labels == 1) * 100.0), 2),
+        "freeform_pct": round(float(np.mean(labels == 2) * 100.0), 2),
+    }

@@ -50,10 +50,12 @@ from nckh_2.backends.smoothing import (
     fair_high_curvature_pitting_and_silhouette,
     pre_smooth_trim_lumps_and_pits,
     reconstruct_symmetric_clean_half,
+    reconstruct_symmetric_clean_half_auto,
     interpolate_point_confidence_to_mesh,
     lock_and_ground_flat_base,
     pymeshlab_two_step_smooth,
     restore_planar_faces_confidence_aware,
+    sharpen_planar_intersection_edges,
     smooth_base_transition_seam,
     smooth_structural_grooves_anisotropic,
     suppress_mesh_spikes,
@@ -718,20 +720,27 @@ def refine_mesh_with_report(
                 f"P95_disp={pl_stats.get('p95_disp_frac_diag')*100:.2f}% diag)"
             )
         if bool(planar_cfg.get("clean_half_mirror_enable", False)):
-            out, ch_stats = reconstruct_symmetric_clean_half(
-                out,
-                symmetry_axis=int(planar_cfg.get("clean_half_mirror_axis", 0)),
-                min_roughness_ratio=float(planar_cfg.get("clean_half_min_roughness_ratio", 1.12)),
-                seam_taubin_iters=int(planar_cfg.get("clean_half_seam_taubin_iters", 6)),
-                max_bbox_dev_pct=float(planar_cfg.get("clean_half_max_bbox_dev_pct", 4.0)),
-            )
+            if bool(planar_cfg.get("clean_half_auto_multi_axis", True)):
+                cand_ax = tuple(int(a) for a in planar_cfg.get("clean_half_candidate_axes", [0, 1]))
+                out, ch_stats = reconstruct_symmetric_clean_half_auto(
+                    out,
+                    candidate_axes=cand_ax,
+                    min_symmetry_overlap=float(planar_cfg.get("clean_half_min_symmetry_overlap", 0.80)),
+                    min_roughness_ratio=float(planar_cfg.get("clean_half_min_roughness_ratio", 1.12)),
+                    seam_taubin_iters=int(planar_cfg.get("clean_half_seam_taubin_iters", 6)),
+                    max_bbox_dev_pct=float(planar_cfg.get("clean_half_max_bbox_dev_pct", 4.0)),
+                )
+            else:
+                out, ch_stats = reconstruct_symmetric_clean_half(
+                    out,
+                    symmetry_axis=int(planar_cfg.get("clean_half_mirror_axis", 0)),
+                    min_roughness_ratio=float(planar_cfg.get("clean_half_min_roughness_ratio", 1.12)),
+                    seam_taubin_iters=int(planar_cfg.get("clean_half_seam_taubin_iters", 6)),
+                    max_bbox_dev_pct=float(planar_cfg.get("clean_half_max_bbox_dev_pct", 4.0)),
+                )
             stage_notes["clean_half_mirror"] = ch_stats
             if ch_stats.get("applied", False):
-                print(
-                    f"  Clean-half mirror reconstruction (axis={ch_stats.get('symmetry_axis')}, "
-                    f"kept={ch_stats.get('kept_half')}, rough {ch_stats.get('rough_dirty_half'):.4f}->"
-                    f"{ch_stats.get('rough_clean_half'):.4f}, bbox_dev={ch_stats.get('bbox_dev_pct'):.2f}%)"
-                )
+                print(f"  Clean-half mirror reconstruction: {ch_stats}")
         elif bool(planar_cfg.get("symmetry_support_enable", False)):
             out, pbs_stats = apply_planar_box_symmetry_support(
                 out,
@@ -754,6 +763,23 @@ def refine_mesh_with_report(
                     f"  Planar box symmetry/envelope support: {pbs_stats.get('vertices_adjusted'):,} verts "
                     f"(sym={pbs_stats.get('symmetry_repaired_vertices'):,}, env={pbs_stats.get('envelope_regularized_vertices'):,}, "
                     f"bbox_dev={pbs_stats.get('bbox_dev_pct'):.2f}%)"
+                )
+        if bool(planar_cfg.get("edge_intersection_sharpen_enable", False)):
+            _bl_now = locked_base_mask if (locked_base_mask is not None and len(locked_base_mask) == len(out.vertices)) else None
+            out, ei_stats = sharpen_planar_intersection_edges(
+                out,
+                lock_flat_base_mask=_bl_now,
+                edge_band_frac=float(planar_cfg.get("edge_intersection_band_frac", 0.045)),
+                pull_strength=float(planar_cfg.get("edge_intersection_pull_strength", 0.55)),
+                max_disp_frac=float(planar_cfg.get("edge_intersection_max_disp_frac", 0.028)),
+                along_edge_smooth_iters=int(planar_cfg.get("edge_intersection_smooth_iters", 8)),
+                max_bbox_dev_pct=float(planar_cfg.get("edge_intersection_max_bbox_dev_pct", 2.5)),
+            )
+            stage_notes["planar_edge_intersection_sharpen"] = ei_stats
+            if ei_stats.get("applied", False):
+                print(
+                    f"  Planar intersection edge sharpening: {ei_stats.get('edges_sharpened')} edges, "
+                    f"{ei_stats.get('vertices_adjusted'):,} verts (bbox_dev={ei_stats.get('bbox_dev_pct'):.2f}%)"
                 )
 
     # Detail-preservation guard strictly on clean high-confidence & structural regions (excludes classified artifacts)

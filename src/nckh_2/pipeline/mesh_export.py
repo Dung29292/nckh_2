@@ -839,6 +839,114 @@ def check_multiview_coverage_gate(
     }
 
 
+def compute_viewing_sphere_coverage(
+    pose_records: list[Any],
+    n_az_bins: int = 12,
+    n_el_bins: int = 4,
+    max_allowed_gap_deg: float = 180.0,
+) -> dict[str, Any]:
+    """Compute active 3D viewing-sphere (azimuth x elevation) coverage feedback right after SfM.
+
+    Returns coverage grid, largest unobserved azimuth gap, missing azimuth/elevation zones,
+    coverage gate status, and actionable capture recommendations.
+    """
+    if not pose_records or len(pose_records) < 3:
+        return {
+            "num_poses": len(pose_records) if pose_records else 0,
+            "status": "insufficient_poses",
+            "passed": False,
+            "isolated": True,
+            "azimuth_coverage_deg": 0.0,
+            "max_angular_gap_deg": 360.0,
+            "elevation_span_deg": 0.0,
+            "grid_coverage_pct": 0.0,
+            "missing_sectors": [],
+            "recommendation": "Need at least 15-30 calibrated views orbiting around the object.",
+        }
+
+    traj = analyze_spherical_trajectory(pose_records)
+    centers = np.array([r.center for r in pose_records], dtype=np.float64)
+    cent_mean = centers.mean(axis=0)
+    rel = centers - cent_mean[None, :]
+    r_xy = np.hypot(rel[:, 0], rel[:, 1])
+    az_deg = np.mod(np.degrees(np.arctan2(rel[:, 1], rel[:, 0])), 360.0)
+    el_deg = np.degrees(np.arctan2(rel[:, 2], np.maximum(r_xy, 1.0e-9)))
+
+    az_idx = np.clip((az_deg / 360.0 * n_az_bins).astype(np.int32), 0, n_az_bins - 1)
+    el_lo, el_hi = -10.0, 80.0
+    el_idx = np.clip(((el_deg - el_lo) / (el_hi - el_lo) * n_el_bins).astype(np.int32), 0, n_el_bins - 1)
+
+    grid = np.zeros((n_el_bins, n_az_bins), dtype=np.int32)
+    for ei, ai in zip(el_idx, az_idx):
+        grid[int(ei), int(ai)] += 1
+
+    theta_cov = float(traj.theta_cov_deg)
+    max_gap = float(np.clip(360.0 - theta_cov, 0.0, 360.0))
+    gate = check_multiview_coverage_gate(max_gap, max_allowed_gap_deg=max_allowed_gap_deg)
+
+    missing_sectors: list[dict[str, Any]] = []
+    az_step = 360.0 / float(n_az_bins)
+    el_step = (el_hi - el_lo) / float(n_el_bins)
+    for ai in range(n_az_bins):
+        if int(grid[:, ai].sum()) == 0:
+            missing_sectors.append({
+                "azimuth_range_deg": [round(ai * az_step, 1), round((ai + 1) * az_step, 1)],
+                "severity": "critical_no_views",
+            })
+
+    el_span = float(np.percentile(el_deg, 95) - np.percentile(el_deg, 5))
+    recs: list[str] = []
+    if not gate["passed"]:
+        recs.append(f"Missing {max_gap:.0f} deg azimuth arc (> {max_allowed_gap_deg:.0f} deg): recapture a full 360 deg orbit.")
+    elif missing_sectors:
+        rng_txt = ", ".join(f"{s['azimuth_range_deg'][0]:.0f}-{s['azimuth_range_deg'][1]:.0f} deg" for s in missing_sectors[:3])
+        recs.append(f"Add views covering missing azimuth sector(s): {rng_txt}.")
+    if el_span < 20.0:
+        recs.append(f"Single-elevation capture (span={el_span:.1f} deg): add a higher 40-60 deg elevation ring for top surface.")
+    if not recs:
+        recs.append("Multi-view spherical coverage is well-balanced.")
+
+    return {
+        "num_poses": len(pose_records),
+        "status": gate["status"],
+        "passed": gate["passed"],
+        "isolated": gate["isolated"],
+        "azimuth_coverage_deg": round(theta_cov, 2),
+        "max_angular_gap_deg": round(max_gap, 2),
+        "elevation_span_deg": round(el_span, 2),
+        "grid_counts": grid.tolist(),
+        "grid_coverage_pct": round(float(np.mean(grid > 0) * 100.0), 1),
+        "missing_sectors": missing_sectors,
+        "recommendation": " ".join(recs),
+    }
+
+
+def export_viewing_sphere_heatmap(cov_report: dict[str, Any], out_png: Path) -> Path | None:
+    """Export a 2D azimuth-vs-elevation viewing-sphere coverage heatmap PNG (CPU-only)."""
+    grid_list = cov_report.get("grid_counts")
+    if not grid_list:
+        return None
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    grid = np.asarray(grid_list, dtype=np.float64)
+    fig, ax = plt.subplots(figsize=(7.5, 3.2), dpi=130)
+    im = ax.imshow(grid, origin="lower", aspect="auto", cmap="YlGnBu", interpolation="nearest")
+    ax.set_xlabel("Azimuth Sector (0..360 deg)")
+    ax.set_ylabel("Elevation Band (-10..80 deg)")
+    ax.set_title(
+        f"Viewing-Sphere Coverage: {cov_report.get('azimuth_coverage_deg', 0):.1f} deg "
+        f"| Max Gap: {cov_report.get('max_angular_gap_deg', 360):.1f} deg | {cov_report.get('status')}"
+    )
+    fig.colorbar(im, ax=ax, label="Camera Views")
+    plt.tight_layout()
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(str(out_png))
+    plt.close(fig)
+    return out_png
+
+
 def _reconstruct_poisson(
     pc: o3d.geometry.PointCloud,
     diag: float,
@@ -2199,6 +2307,77 @@ def _inject_solid_base_boundary_condition(
         f"+{len(base_pts):,} flat base + {n_skirt:,} lower-skirt pts -> {len(p_comb):,} pts"
     )
     return out, z_base
+
+
+def discover_object_symmetries(
+    pts: np.ndarray,
+    diag: float,
+    min_overlap: float = 0.82,
+    inlier_frac: float = 0.035,
+    p50_max_frac: float = 0.025,
+    rotational_orders: tuple[int, ...] = (2, 3, 4, 6),
+) -> dict[str, Any]:
+    """Automatically discover verified mirror (X, Y) and rotational (C_n) symmetries on a canonical Z-up point cloud.
+
+    Never forces symmetry on asymmetric objects: each candidate transform is accepted ONLY when
+    its nearest-neighbor overlap >= ``min_overlap`` within ``inlier_frac * diag`` and median error <= ``p50_max_frac * diag``.
+    """
+    from scipy.spatial import cKDTree
+
+    p = np.asarray(pts, dtype=np.float64)
+    if len(p) < 120 or diag <= 1.0e-6:
+        return {"verified_mirrors": [], "verified_rotations": [], "center_xy": [0.0, 0.0], "details": {}}
+
+    sub_n = min(len(p), 6000)
+    sub_idx = np.linspace(0, len(p) - 1, sub_n, dtype=np.int64)
+    p_sub = p[sub_idx]
+    tree = cKDTree(p)
+
+    p_lo = np.percentile(p, 2.0, axis=0)
+    p_hi = np.percentile(p, 98.0, axis=0)
+    cx = 0.5 * float(p_lo[0] + p_hi[0])
+    cy = 0.5 * float(p_lo[1] + p_hi[1])
+    thr = float(inlier_frac) * diag
+
+    verified_mirrors: list[int] = []
+    verified_rotations: list[int] = []
+    details: dict[str, Any] = {}
+
+    for ax, c_val, name in ((0, cx, "mirror_X"), (1, cy, "mirror_Y")):
+        q = p_sub.copy()
+        q[:, ax] = 2.0 * c_val - q[:, ax]
+        d, _ = tree.query(q, k=1, workers=-1)
+        ov = float(np.mean(d <= thr))
+        p50 = float(np.median(d) / diag)
+        ok = (ov >= float(min_overlap)) and (p50 <= float(p50_max_frac))
+        details[name] = {"axis": ax, "overlap": round(ov, 4), "p50_frac": round(p50, 5), "verified": ok}
+        if ok:
+            verified_mirrors.append(ax)
+
+    for order in rotational_orders:
+        if int(order) < 2:
+            continue
+        ang = 2.0 * np.pi / float(order)
+        ca, sa = float(np.cos(ang)), float(np.sin(ang))
+        dx = p_sub[:, 0] - cx
+        dy = p_sub[:, 1] - cy
+        q = p_sub.copy()
+        q[:, 0] = cx + ca * dx - sa * dy
+        q[:, 1] = cy + sa * dx + ca * dy
+        d, _ = tree.query(q, k=1, workers=-1)
+        ov = float(np.mean(d <= thr))
+        p50 = float(np.median(d) / diag)
+        ok = (ov >= float(min_overlap)) and (p50 <= float(p50_max_frac))
+        details[f"rot_C{order}"] = {"order": int(order), "overlap": round(ov, 4), "p50_frac": round(p50, 5), "verified": ok}
+        if ok:
+            verified_rotations.append(int(order))
+
+    return {
+        "verified_mirrors": verified_mirrors,
+        "verified_rotations": verified_rotations,
+        "center_xy": [round(cx, 5), round(cy, 5)],
+        "details": details,
+    }
 
 
 def _apply_verified_symmetry_completion(

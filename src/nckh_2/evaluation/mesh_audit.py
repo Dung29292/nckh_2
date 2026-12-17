@@ -1122,3 +1122,104 @@ def diagnose_pointcloud_to_mesh_artifacts(
             100.0 * float(np.mean(ar_f > 6.0)) if len(ar_f) > 0 else 0.0, 2
         )
     return rep
+
+
+def compute_actual_mesh_displacement(
+    mesh_before: o3d.geometry.TriangleMesh,
+    mesh_after: o3d.geometry.TriangleMesh,
+) -> dict[str, Any]:
+    """Measure true vertex/surface displacement between before & after meshes (prevents silent no-op edits)."""
+    v0 = np.asarray(mesh_before.vertices, dtype=np.float64)
+    v1 = np.asarray(mesh_after.vertices, dtype=np.float64)
+    if len(v0) == 0 or len(v1) == 0:
+        return {"mean_disp_pct_diag": 0.0, "p95_disp_pct_diag": 0.0, "max_disp_pct_diag": 0.0, "moved_gt_1pct_diag_pct": 0.0}
+    diag = max(float(np.linalg.norm(v0.max(axis=0) - v0.min(axis=0))), 1.0e-6)
+    if len(v0) == len(v1):
+        d = np.linalg.norm(v1 - v0, axis=1)
+    else:
+        sub_n = min(len(v1), 25000)
+        v1_s = v1[np.linspace(0, len(v1) - 1, sub_n, dtype=np.int64)]
+        d, _ = cKDTree(v0).query(v1_s, k=1, workers=-1)
+    return {
+        "mean_disp_pct_diag": round(float(np.mean(d) / diag * 100.0), 3),
+        "p95_disp_pct_diag": round(float(np.percentile(d, 95) / diag * 100.0), 3),
+        "max_disp_pct_diag": round(float(np.max(d) / diag * 100.0), 3),
+        "moved_gt_1pct_diag_pct": round(float(np.mean(d > 0.01 * diag) * 100.0), 2),
+    }
+
+
+def render_6view_before_after_sheet(
+    mesh_before: o3d.geometry.TriangleMesh,
+    mesh_after: o3d.geometry.TriangleMesh,
+    out_png: Path,
+    title: str = "",
+) -> dict[str, Any]:
+    """Render a 6-view orthographic shaded Before-vs-After comparison PNG on CPU (0 MB VRAM).
+
+    Returns actual displacement stats plus path to saved PNG.
+    """
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from matplotlib.collections import PolyCollection
+
+    views = [
+        ("top_+Z", (0, 1, 2, 1.0), np.array([0.2, 0.3, 0.93]), 2, 1.0),
+        ("front_-Y", (0, 2, 1, -1.0), np.array([0.2, -0.92, 0.33]), 1, -1.0),
+        ("back_+Y", (0, 2, 1, 1.0), np.array([0.2, 0.92, 0.33]), 1, 1.0),
+        ("left_-X", (1, 2, 0, -1.0), np.array([-0.92, 0.25, 0.30]), 0, -1.0),
+        ("right_+X", (1, 2, 0, 1.0), np.array([0.92, 0.25, 0.30]), 0, 1.0),
+        ("bottom_-Z", (0, 1, 2, -1.0), np.array([0.2, 0.3, -0.93]), 2, -1.0),
+    ]
+
+    def _draw_one(ax: Any, mesh: o3d.geometry.TriangleMesh, spec: tuple[Any, ...], label: str) -> None:
+        _, (ax_x, ax_y, ax_z, z_sign), light, n_ax, n_sign = spec
+        m = o3d.geometry.TriangleMesh(mesh)
+        m.compute_triangle_normals()
+        v = np.asarray(m.vertices, dtype=np.float64)
+        t = np.asarray(m.triangles, dtype=np.int32)
+        tn = np.asarray(m.triangle_normals, dtype=np.float64)
+        if len(v) == 0 or len(t) == 0:
+            ax.set_title(f"{label} (empty)", fontsize=8)
+            return
+        vis = (tn[:, n_ax] * n_sign) > -0.05
+        t_vis = t[vis]
+        tn_vis = tn[vis]
+        if len(t_vis) == 0:
+            t_vis, tn_vis = t, tn
+        # Cap drawn triangles for fast CPU rendering while keeping crisp shading
+        if len(t_vis) > 45000:
+            stride = max(1, len(t_vis) // 45000)
+            t_vis = t_vis[::stride]
+            tn_vis = tn_vis[::stride]
+        x2, y2, zd = v[:, ax_x], v[:, ax_y], v[:, ax_z] * z_sign
+        order = np.argsort(zd[t_vis].mean(axis=1))
+        t_ord = t_vis[order]
+        tn_ord = tn_vis[order]
+        lu = light / np.linalg.norm(light)
+        shade = np.clip(0.22 + 0.78 * np.abs(tn_ord @ lu), 0.15, 0.98)
+        polys = np.stack([x2[t_ord], y2[t_ord]], axis=-1)
+        cols = np.column_stack([shade, shade, shade, np.ones_like(shade)])
+        ax.add_collection(PolyCollection(polys, facecolors=cols, edgecolors="none", antialiased=False))
+        ax.set_xlim(float(x2.min()) - 0.05, float(x2.max()) + 0.05)
+        ax.set_ylim(float(y2.min()) - 0.05, float(y2.max()) + 0.05)
+        ax.set_aspect("equal")
+        ax.set_facecolor("#3a3a3a")
+        ax.set_title(label, fontsize=8)
+        ax.set_xticks([])
+        ax.set_yticks([])
+
+    fig, axes = plt.subplots(2, 6, figsize=(18, 6.2), dpi=120)
+    for idx, sp in enumerate(views):
+        _draw_one(axes[0, idx], mesh_before, sp, f"BEFORE: {sp[0]}")
+        _draw_one(axes[1, idx], mesh_after, sp, f"AFTER: {sp[0]}")
+    if title:
+        fig.suptitle(title, fontsize=11)
+    plt.tight_layout()
+    out_png.parent.mkdir(parents=True, exist_ok=True)
+    fig.savefig(str(out_png))
+    plt.close(fig)
+
+    disp = compute_actual_mesh_displacement(mesh_before, mesh_after)
+    disp["output_png"] = str(out_png)
+    return disp

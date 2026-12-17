@@ -2277,6 +2277,212 @@ def reconstruct_symmetric_clean_half(
     }
 
 
+def reconstruct_symmetric_clean_half_auto(
+    mesh: o3d.geometry.TriangleMesh,
+    candidate_axes: tuple[int, ...] = (0, 1),
+    min_symmetry_overlap: float = 0.80,
+    min_roughness_ratio: float = 1.12,
+    seam_taubin_iters: int = 6,
+    max_bbox_dev_pct: float = 4.0,
+) -> tuple[o3d.geometry.TriangleMesh, dict[str, Any]]:
+    """Automatically verify symmetry across candidate axes (X, Y) and apply clean-half mirror reconstruction.
+
+    Supports automatic multi-axis (Quarter-to-Full) reconstruction when BOTH X and Y pass
+    geometric mirror overlap verification, while strictly skipping asymmetric shapes.
+    """
+    from scipy.spatial import cKDTree
+
+    cur = o3d.geometry.TriangleMesh(mesh)
+    applied_axes: list[dict[str, Any]] = []
+    skipped_axes: list[dict[str, Any]] = []
+
+    for ax in candidate_axes:
+        if ax not in (0, 1):
+            continue
+        v = np.asarray(cur.vertices, dtype=np.float64)
+        if len(v) < 200:
+            break
+        ext = v.max(axis=0) - v.min(axis=0)
+        diag = float(np.linalg.norm(ext))
+        if diag <= 1.0e-6:
+            break
+        p_lo, p_hi = float(np.percentile(v[:, ax], 2.0)), float(np.percentile(v[:, ax], 98.0))
+        c_mid = 0.5 * (p_lo + p_hi)
+        sub_n = min(len(v), 5000)
+        v_sub = v[np.linspace(0, len(v) - 1, sub_n, dtype=np.int64)]
+        q = v_sub.copy()
+        q[:, ax] = 2.0 * c_mid - q[:, ax]
+        d, _ = cKDTree(v).query(q, k=1, workers=-1)
+        ov = float(np.mean(d <= 0.045 * diag))
+        if ov < float(min_symmetry_overlap):
+            skipped_axes.append({"axis": int(ax), "reason": f"asymmetric_overlap({ov:.3f}<{min_symmetry_overlap:.2f})"})
+            continue
+
+        cur_next, st = reconstruct_symmetric_clean_half(
+            cur,
+            symmetry_axis=int(ax),
+            min_roughness_ratio=float(min_roughness_ratio),
+            seam_taubin_iters=int(seam_taubin_iters),
+            max_bbox_dev_pct=float(max_bbox_dev_pct),
+        )
+        if st.get("applied", False):
+            cur = cur_next
+            st["verified_overlap"] = round(ov, 4)
+            applied_axes.append(st)
+        else:
+            skipped_axes.append({"axis": int(ax), "verified_overlap": round(ov, 4), "reason": st.get("reason", "skipped")})
+
+    return cur, {
+        "applied": len(applied_axes) > 0,
+        "axes_applied": [int(a["symmetry_axis"]) for a in applied_axes],
+        "applied_details": applied_axes,
+        "skipped_details": skipped_axes,
+    }
+
+
+def sharpen_planar_intersection_edges(
+    mesh: o3d.geometry.TriangleMesh,
+    lock_flat_base_mask: np.ndarray | None = None,
+    edge_band_frac: float = 0.045,
+    pull_strength: float = 0.55,
+    max_disp_frac: float = 0.028,
+    along_edge_smooth_iters: int = 8,
+    max_bbox_dev_pct: float = 2.5,
+) -> tuple[o3d.geometry.TriangleMesh, dict[str, Any]]:
+    """Straighten ragged/wrinkled outer box edges along the exact intersection lines of adjacent modal box planes.
+
+    Strictly locks ``Z = 0`` flat base, skips non-box shapes, and rolls back automatically if
+    bounding-box deviation exceeds ``max_bbox_dev_pct``.
+    """
+    from scipy import sparse
+
+    out = o3d.geometry.TriangleMesh(mesh)
+    verts = np.asarray(out.vertices, dtype=np.float64).copy()
+    tris = np.asarray(out.triangles, dtype=np.int32)
+    n_v = len(verts)
+    if n_v < 150 or len(tris) < 100:
+        return out, {"applied": False, "reason": "mesh_too_small", "edges_sharpened": 0}
+
+    bmin = verts.min(axis=0)
+    bmax = verts.max(axis=0)
+    ext = bmax - bmin
+    diag = float(np.linalg.norm(ext))
+    if diag <= 1.0e-6:
+        return out, {"applied": False, "reason": "degenerate_bbox", "edges_sharpened": 0}
+
+    out.compute_triangle_normals()
+    out.compute_vertex_normals()
+    vn = np.asarray(out.vertex_normals, dtype=np.float64)
+    vn = np.divide(vn, np.maximum(np.linalg.norm(vn, axis=1, keepdims=True), 1.0e-12))
+
+    base_m = (
+        np.asarray(lock_flat_base_mask, dtype=bool)
+        if (lock_flat_base_mask is not None and len(lock_flat_base_mask) == n_v)
+        else ((verts[:, 2] - float(bmin[2])) <= 0.015 * max(float(ext[2]), 1.0e-6)) & (vn[:, 2] < -0.75)
+    )
+
+    axes = {
+        "top_+Z": (2, 1.0, np.array([0.0, 0.0, 1.0])),
+        "left_-X": (0, -1.0, np.array([-1.0, 0.0, 0.0])),
+        "right_+X": (0, 1.0, np.array([1.0, 0.0, 0.0])),
+        "front_-Y": (1, -1.0, np.array([0.0, -1.0, 0.0])),
+        "back_+Y": (1, 1.0, np.array([0.0, 1.0, 0.0])),
+    }
+    offsets: dict[str, float] = {}
+    for s_name, (ax_i, sign_i, n_ax) in axes.items():
+        m_s = ((vn @ n_ax) >= 0.78) & (~base_m)
+        if int(np.sum(m_s)) < max(30, int(0.015 * n_v)):
+            continue
+        offsets[s_name] = _estimate_modal_plane_offset(verts[m_s] @ n_ax)
+
+    if len(offsets) < 3:
+        return out, {"applied": False, "reason": "insufficient_box_planes", "edges_sharpened": 0}
+
+    # Build 1-ring normalized adjacency W
+    edges = np.vstack([tris[:, [0, 1]], tris[:, [1, 2]], tris[:, [2, 0]]])
+    rows = np.concatenate([edges[:, 0], edges[:, 1]])
+    cols = np.concatenate([edges[:, 1], edges[:, 0]])
+    adj = sparse.csr_matrix((np.ones(len(rows), dtype=np.float64), (rows, cols)), shape=(n_v, n_v))
+    adj.sum_duplicates()
+    adj.data[:] = 1.0
+    deg = np.asarray(adj.sum(axis=1)).ravel()
+    W = sparse.diags(np.where(deg > 0, 1.0 / np.maximum(deg, 1.0), 0.0)) @ adj
+
+    band = float(edge_band_frac) * diag
+    max_disp = float(max_disp_frac) * diag
+    v_new = verts.copy()
+    edge_pairs = [
+        ("top_+Z", "left_-X"),
+        ("top_+Z", "right_+X"),
+        ("top_+Z", "front_-Y"),
+        ("top_+Z", "back_+Y"),
+        ("left_-X", "front_-Y"),
+        ("left_-X", "back_+Y"),
+        ("right_+X", "front_-Y"),
+        ("right_+X", "back_+Y"),
+    ]
+    total_edge_m = np.zeros(n_v, dtype=bool)
+    n_edges_done = 0
+
+    for p1, p2 in edge_pairs:
+        if p1 not in offsets or p2 not in offsets:
+            continue
+        ax1, s1, n1 = axes[p1]
+        ax2, s2, n2 = axes[p2]
+        d1 = offsets[p1] - (v_new @ n1)
+        d2 = offsets[p2] - (v_new @ n2)
+        # Vertices in the outer intersection rim band where both normals have positive support
+        in_band = (
+            (np.abs(d1) <= band)
+            & (np.abs(d2) <= band)
+            & ((vn @ (n1 + n2)) > 0.35)
+            & (~base_m)
+        )
+        if int(np.sum(in_band)) < 15:
+            continue
+        # Smoothly pull protruding/recessed rim jitter toward the exact intersection line (d1=0, d2=0)
+        w1 = np.clip(1.0 - np.abs(d1) / band, 0.0, 1.0)
+        w2 = np.clip(1.0 - np.abs(d2) / band, 0.0, 1.0)
+        w_e = np.where(in_band, float(pull_strength) * (w1 * w2), 0.0)
+        step = (w_e * d1)[:, None] * n1[None, :] + (w_e * d2)[:, None] * n2[None, :]
+        step = W @ (W @ step)
+        step[base_m] = 0.0
+        sn = np.linalg.norm(step, axis=1, keepdims=True)
+        step = step * np.minimum(1.0, max_disp / np.maximum(sn, 1.0e-12))
+        v_new += step
+        total_edge_m |= in_band
+        n_edges_done += 1
+
+    if n_edges_done == 0 or not np.any(total_edge_m):
+        return out, {"applied": False, "reason": "no_rim_edges_adjusted", "edges_sharpened": 0}
+
+    # Gentle Taubin polish strictly on the sharpened edge band to keep creases smooth along each edge
+    if int(along_edge_smooth_iters) > 0:
+        w_t = np.where(total_edge_m & (~base_m), 0.55, 0.0)[:, None]
+        for _ in range(int(along_edge_smooth_iters)):
+            v_new = v_new + (0.35 * w_t) * ((W @ v_new) - v_new)
+            v_new = v_new + (-0.37 * w_t) * ((W @ v_new) - v_new)
+            delta = v_new - verts
+            dn = np.linalg.norm(delta, axis=1, keepdims=True)
+            v_new = verts + delta * np.minimum(1.0, max_disp / np.maximum(dn, 1.0e-12))
+            v_new[base_m] = verts[base_m]
+
+    ext_a = v_new.max(axis=0) - v_new.min(axis=0)
+    bbox_dev = float(np.max(np.abs(ext_a - ext) / np.maximum(ext, 1.0e-6)) * 100.0)
+    if bbox_dev > float(max_bbox_dev_pct):
+        return out, {"applied": False, "reason": f"rollback_bbox_dev({bbox_dev:.2f}%>{max_bbox_dev_pct:.1f}%)", "edges_sharpened": 0}
+
+    out.vertices = o3d.utility.Vector3dVector(v_new)
+    out.compute_triangle_normals()
+    out.compute_vertex_normals()
+    return out, {
+        "applied": True,
+        "edges_sharpened": n_edges_done,
+        "vertices_adjusted": int(np.sum(total_edge_m)),
+        "bbox_dev_pct": round(bbox_dev, 3),
+    }
+
+
 def _estimate_modal_plane_offset(
     proj: np.ndarray,
     conf: np.ndarray | None = None,

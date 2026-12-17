@@ -43,6 +43,9 @@ surface_profiles:
       void_fill_rel_depth_tol: 0.03
       void_fill_max_3d_depth_err_frac: 0.012
       void_fill_mask_min_consistency: 0.85
+      glare_mask_enable: true
+      glare_v_threshold: 240
+      glare_s_threshold: 22
     mesh_export:
       pre_poisson_sor_std_ratio: 2.8
       mls_outlier_sigma: 2.5
@@ -75,10 +78,21 @@ surface_profiles:
         artifact_max_disp_frac: 0.14
         artifact_strength: 0.90
         clean_half_mirror_enable: true
+        clean_half_auto_multi_axis: true
+        clean_half_candidate_axes:
+        - 0
+        - 1
+        clean_half_min_symmetry_overlap: 0.8
         clean_half_mirror_axis: 0
         clean_half_min_roughness_ratio: 1.12
         clean_half_seam_taubin_iters: 6
         clean_half_max_bbox_dev_pct: 4.0
+        edge_intersection_sharpen_enable: true
+        edge_intersection_band_frac: 0.045
+        edge_intersection_pull_strength: 0.55
+        edge_intersection_max_disp_frac: 0.028
+        edge_intersection_smooth_iters: 8
+        edge_intersection_max_bbox_dev_pct: 2.5
         symmetry_support_enable: true
         symmetry_blend_strength: 0.92
         symmetry_max_disp_frac: 0.20
@@ -139,6 +153,9 @@ surface_profiles:
       void_fill_rel_depth_tol: 0.03
       void_fill_max_3d_depth_err_frac: 0.012
       void_fill_mask_min_consistency: 0.85
+      glare_mask_enable: true
+      glare_v_threshold: 240
+      glare_s_threshold: 22
     mesh_export:
       pre_poisson_sor_std_ratio: 2.8
       mls_outlier_sigma: 2.5
@@ -241,6 +258,9 @@ surface_profiles:
       void_fill_rel_depth_tol: 0.03
       void_fill_max_3d_depth_err_frac: 0.012
       void_fill_mask_min_consistency: 0.85
+      glare_mask_enable: true
+      glare_v_threshold: 240
+      glare_s_threshold: 22
     mesh_export:
       stat_ratio: 2.2
       stat_ratio_min: 1.8
@@ -365,6 +385,9 @@ surface_profiles:
       void_fill_rel_depth_tol: 0.03
       void_fill_max_3d_depth_err_frac: 0.012
       void_fill_mask_min_consistency: 0.85
+      glare_mask_enable: true
+      glare_v_threshold: 240
+      glare_s_threshold: 22
     mesh_export:
       pre_poisson_sor_std_ratio: 2.8
       mls_outlier_sigma: 2.5
