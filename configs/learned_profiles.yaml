@@ -74,14 +74,13 @@ surface_profiles:
         normal_align_cos: 0.79
         flat_pin_frac: 0.012
         post_taubin_iters: 24
-        artifact_max_dev_frac: 0.18
-        artifact_max_disp_frac: 0.14
-        artifact_strength: 0.90
+        artifact_max_dev_frac: 0.08
+        artifact_max_disp_frac: 0.055
+        artifact_strength: 0.72
         clean_half_mirror_enable: true
-        clean_half_auto_multi_axis: true
+        clean_half_auto_multi_axis: false
         clean_half_candidate_axes:
         - 0
-        - 1
         clean_half_min_symmetry_overlap: 0.8
         clean_half_mirror_axis: 0
         clean_half_min_roughness_ratio: 1.12
@@ -299,38 +298,38 @@ surface_profiles:
       base_seam_smoothing:
         enable: true
         band_z_lo_frac: 0.02
-        band_z_hi_frac: 0.14
+        band_z_hi_frac: 0.12
         flat_pin_frac: 0.015
-        iterations: 8
-        max_disp_frac: 0.012
+        iterations: 6
+        max_disp_frac: 0.01
       pre_smooth_lump_pit_trim:
         enable: true
-        envelope_rings: 48
-        mad_sigma: 1.35
-        min_dev_frac: 0.002
-        pull_strength: 0.92
-        max_disp_frac: 0.045
+        envelope_rings: 44
+        mad_sigma: 1.0
+        min_dev_frac: 0.0012
+        pull_strength: 0.94
+        max_disp_frac: 0.048
         silhouette_trim_enable: true
       flank_pitting_cleanup:
         enable: true
-        roughness_sigma: 1.05
-        iterations: 28
-        max_disp_frac: 0.038
+        roughness_sigma: 1.15
+        iterations: 18
+        max_disp_frac: 0.022
         flat_pin_frac: 0.015
         protect_boundary: true
-        envelope_rings: 24
-        envelope_pull: 0.75
-        groove_protect_weight: 0.08
+        envelope_rings: 16
+        envelope_pull: 0.65
+        groove_protect_weight: 0.01
         min_groove_span_frac: 0.08
       bilateral_symmetry_fairing:
-        enable: true
+        enable: false
         symmetry_axis: 1
-        blend_strength: 0.72
-        max_asym_blend_frac: 0.065
-        max_disp_frac: 0.035
+        blend_strength: 0.45
+        max_asym_blend_frac: 0.04
+        max_disp_frac: 0.018
         min_symmetry_overlap: 0.78
         flat_pin_frac: 0.015
-        post_taubin_iters: 14
+        post_taubin_iters: 4
       anisotropic_groove_smoothing:
         enable: true
         iterations: 10

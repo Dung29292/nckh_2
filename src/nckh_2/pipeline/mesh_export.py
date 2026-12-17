@@ -610,14 +610,34 @@ def _establish_canonical_frame(
             ev_all, vec_all = np.linalg.eigh(cov_all)
             slab_ratio = float(ev_all[0]) / max(float(ev_all[1]), 1.0e-12)
             # Level thin flat slabs (< 0.08, up to 40 deg) and low-profile flat-bottomed objects
-            # (< 0.38, e.g. computer mouse/keyboard/remote filmed handheld with 20-35 deg dome tilt).
+            # (< 0.38, e.g. computer mouse filmed handheld with 20-35 deg dome tilt),
+            # STRICTLY gating low-profile objects on full azimuth coverage (max_az_gap <= 95 deg)
+            # and genuinely flat height/width ratio so partial-arc boxes keep SfM camera up-axis.
             if slab_ratio < 0.38:
                 slab_n = vec_all[:, 0].copy()
                 slab_n /= max(float(np.linalg.norm(slab_n)), 1.0e-12)
                 if float(np.dot(slab_n, up_hint)) < 0.0:
                     slab_n = -slab_n
+                allow_low_profile = True
+                if slab_ratio >= 0.08:
+                    # Check CAMERA azimuth coverage around up_hint: partial-arc boxes (e.g. 135 deg gap)
+                    # must keep SfM camera up-axis rather than tilting toward an L-shaped missing-wall PCA.
+                    R_u = _rodrigues_align_to_z(up_hint)
+                    az_src = (cams - m_cent) if len(cams) >= 10 else centered
+                    p_u = az_src @ R_u.T
+                    az_u = np.sort(np.mod(np.degrees(np.arctan2(p_u[:, 1], p_u[:, 0])), 360.0))
+                    if len(az_u) >= 10:
+                        gaps = np.diff(az_u)
+                        wrap_g = 360.0 - (az_u[-1] - az_u[0])
+                        max_az_gap = float(max(float(gaps.max()), float(wrap_g)))
+                    else:
+                        max_az_gap = 360.0
+                    # Check aspect ratio along slab_n vs mid axis
+                    s_thin = float(np.percentile(centered @ slab_n, 98) - np.percentile(centered @ slab_n, 2))
+                    s_mid = float(np.percentile(centered @ vec_all[:, 1], 98) - np.percentile(centered @ vec_all[:, 1], 2))
+                    allow_low_profile = (max_az_gap <= 95.0) and ((s_thin / max(s_mid, 1.0e-6)) < 0.72)
                 min_cos = 0.766 if slab_ratio < 0.08 else 0.819  # 40 deg for thin slab, 35 deg for low-profile
-                if float(np.dot(slab_n, up_hint)) >= min_cos:
+                if allow_low_profile and float(np.dot(slab_n, up_hint)) >= min_cos:
                     n_z = slab_n
                     align_src = f"{align_src} + {'thin-slab' if slab_ratio < 0.08 else 'low-profile'} refine"
 

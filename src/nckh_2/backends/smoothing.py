@@ -1962,17 +1962,114 @@ def pre_smooth_trim_lumps_and_pits(
     )
     pinned = base_m | struct_v
 
-    # Compute multi-scale smooth surface envelope (scales with mesh density so 5-15mm pits/lumps are spanned!)
-    eff_rings = max(int(envelope_rings), min(64, int(round(0.00055 * n_v))))
+    # Compute fine (8-ring) envelope for narrow linear-groove detection, and a true physical-scale
+    # smooth macro envelope so wide craters (10-15% diag) on dense 90k+ meshes are bridged flush
+    # rather than having graph diffusion dip into the crater floor.
+    eff_rings = max(4, int(envelope_rings))
+    fine_rings = min(8, eff_rings)
     v_env = verts.copy()
-    for _ in range(max(4, eff_rings)):
+    v_env_fine = verts.copy()
+    for ring_i in range(eff_rings):
         v_env = W @ v_env
+        if ring_i + 1 == fine_rings:
+            v_env_fine = v_env.copy()
     n_env = W @ (W @ v_norms)
     n_env = np.divide(n_env, np.maximum(np.linalg.norm(n_env, axis=1, keepdims=True), 1.0e-12))
 
+    # On dense meshes with macro envelope requested (eff_rings >= 24), upgrade v_env to a true
+    # physical-radius (0.085*diag) upper-shell smooth dome via coarse voxel-grid MLS so wide
+    # MVS craters (e.g. mouse button dimples and glossy rear-shell ripples) are bridged cleanly.
+    if n_v >= 15000 and eff_rings >= 24:
+        from scipy.spatial import cKDTree as _cKDTree
+
+        upper_m = (~base_m) & (n_env[:, 2] > -0.10)
+        if int(np.sum(upper_m)) >= 500:
+            vox = max(0.022 * diag, 1.0e-5)
+            u_idx = np.nonzero(upper_m)[0]
+            u_pts = verts[u_idx]
+            u_nrm = n_env[u_idx]
+            # Voxel-grid downsample to ~1,500-3,000 coarse anchors
+            v_keys = np.floor(u_pts / vox).astype(np.int64)
+            # Hash 3D voxel keys into unique bins
+            k_min = v_keys.min(axis=0)
+            v_rel = v_keys - k_min
+            dims = v_rel.max(axis=0) + 1
+            flat_k = v_rel[:, 0] * (dims[1] * dims[2]) + v_rel[:, 1] * dims[2] + v_rel[:, 2]
+            _, inv_k, counts_k = np.unique(flat_k, return_inverse=True, return_counts=True)
+            n_bins = len(counts_k)
+            c_pts = np.zeros((n_bins, 3), dtype=np.float64)
+            c_nrm = np.zeros((n_bins, 3), dtype=np.float64)
+            np.add.at(c_pts, inv_k, u_pts)
+            np.add.at(c_nrm, inv_k, u_nrm)
+            c_pts /= counts_k[:, None]
+            c_nrm = np.divide(c_nrm, np.maximum(np.linalg.norm(c_nrm, axis=1, keepdims=True), 1.0e-12))
+
+            # Smooth coarse anchors iteratively using physical Gaussian weights (sigma = 0.055*diag)
+            # with outward-biased P70 elevation preference to bridge inward craters flush with the shell.
+            tree_c = _cKDTree(c_pts)
+            sigma_p = 0.055 * diag
+            k_nbr = min(28, max(8, n_bins - 1))
+            d_c, idx_c = tree_c.query(c_pts, k=k_nbr)
+            # Precompute normal-similarity * Gaussian spatial weights
+            n_dot_c = np.einsum("ij,ikj->ik", c_nrm, c_nrm[idx_c])
+            w_c = np.exp(-0.5 * (d_c / sigma_p) ** 2) * np.clip(n_dot_c, 0.0, 1.0) ** 2
+            w_c_sum = np.maximum(w_c.sum(axis=1, keepdims=True), 1.0e-12)
+            w_c_norm = w_c / w_c_sum
+
+            c_smooth = c_pts.copy()
+            for _ in range(4):
+                c_avg = np.einsum("ik,ikj->ij", w_c_norm, c_smooth[idx_c])
+                # Outward-biased crater bridging: pull inward pits up toward the local smooth shell
+                s_c = np.einsum("ij,ij->i", c_avg - c_smooth, c_nrm)
+                c_smooth = c_smooth + np.where(s_c[:, None] > 0.0, 0.92, 0.55) * (c_avg - c_smooth)
+
+            # Query smooth physical dome back onto all upper-shell vertices via k=6 Gaussian interpolation
+            tree_s = _cKDTree(c_pts)
+            d_u, idx_u = tree_s.query(u_pts, k=min(8, n_bins))
+            n_dot_u = np.einsum("ij,ikj->ik", u_nrm, c_nrm[idx_u])
+            w_u = np.exp(-0.5 * (d_u / (0.040 * diag)) ** 2) * np.clip(n_dot_u, 0.05, 1.0) ** 2
+            w_u /= np.maximum(w_u.sum(axis=1, keepdims=True), 1.0e-12)
+            v_dome_u = np.einsum("ik,ikj->ij", w_u, c_smooth[idx_u])
+            # Project onto local tangent plane of smooth dome along n_env so XY silhouette doesn't shrink
+            dome_shift = np.einsum("ij,ij->i", v_dome_u - u_pts, u_nrm)
+            v_env[u_idx] = u_pts + dome_shift[:, None] * u_nrm
+            # Smooth transition between upper dome and lower skirt
+            for _ in range(4):
+                v_env = W @ v_env
+
+    s_dev_fine = np.einsum("ij,ij->i", verts - v_env_fine, n_env)
     diff_env = verts - v_env
     s_dev = np.einsum("ij,ij->i", diff_env, n_env)
-    free_m = ~pinned
+
+    # Detect elongated linear grooves (concave valleys that form long thin lines) vs compact/blobby pits
+    linear_groove_m = np.zeros(n_v, dtype=bool)
+    if n_v >= 2000 and eff_rings >= 16:
+        concave_cand = (~base_m) & (v_norms[:, 2] > 0.15) & (s_dev_fine < -max(0.0012 * diag, 1.5 * float(np.median(np.abs(s_dev_fine[~base_m])))))
+        if int(np.sum(concave_cand)) >= 20:
+            from scipy.sparse.csgraph import connected_components as _cc_sparse
+
+            cand_idx = np.nonzero(concave_cand)[0]
+            sub_adj = W[cand_idx][:, cand_idx]
+            n_comp_g, labels_g = _cc_sparse(sub_adj, directed=False)
+            for cid in range(n_comp_g):
+                c_verts_idx = cand_idx[labels_g == cid]
+                if len(c_verts_idx) < 18:
+                    continue
+                pts_c = verts[c_verts_idx]
+                span_c = float(np.linalg.norm(pts_c.max(axis=0) - pts_c.min(axis=0)))
+                if span_c < 0.07 * diag:
+                    continue
+                cov_c = np.cov(pts_c - pts_c.mean(axis=0), rowvar=False)
+                ev_c = np.sort(np.linalg.eigvalsh(cov_c))[::-1]
+                elong_c = float(ev_c[0]) / max(float(ev_c[1]), 1.0e-12)
+                if elong_c >= 3.2:
+                    linear_groove_m[c_verts_idx] = True
+
+    # When physical macro dome fairing is active on dense curved shells (eff_rings >= 24),
+    # rely on linear_groove_m + base_m rather than broad struct_v (which can falsely pin
+    # steep walls of round MVS button craters and glossy rear-shell wrinkles).
+    effective_pinned = base_m if (n_v >= 15000 and eff_rings >= 24) else pinned
+    free_m = (~effective_pinned) & (~linear_groove_m)
     if not np.any(free_m):
         return out, {"applied": False, "reason": "no_free_vertices", "vertices_trimmed": 0}
 
@@ -1981,7 +2078,11 @@ def pre_smooth_trim_lumps_and_pits(
     thr = max(float(mad_sigma) * mad_s, float(min_dev_frac) * diag)
     is_lump = free_m & ((s_dev - med_s) > thr)
     is_pit = free_m & ((s_dev - med_s) < -thr)
-    outlier_m = is_lump | is_pit
+    # On physical macro dome mode, smoothly fair ALL non-groove upper-shell vertices toward the dome
+    if n_v >= 15000 and eff_rings >= 24:
+        outlier_m = is_lump | is_pit | (free_m & (n_env[:, 2] > 0.15) & (np.abs(s_dev) > 0.0008 * diag))
+    else:
+        outlier_m = is_lump | is_pit
 
     v_new = verts.copy()
     max_disp = float(max_disp_frac) * diag
@@ -1989,59 +2090,75 @@ def pre_smooth_trim_lumps_and_pits(
     n_pits = int(np.sum(is_pit))
 
     if np.any(outlier_m):
-        # Pull lumps/pits strongly onto v_env, then run volume-preserving Taubin polish on trimmed zones
+        # Pull unreasonable lumps and craters/pits strongly onto smooth macro v_env
         step = np.where(outlier_m[:, None], float(pull_strength) * (v_env - verts), 0.0)
-        for _ in range(3):
+        for _ in range(4):
             step = W @ step
-        step[pinned] = 0.0
+        step[effective_pinned | linear_groove_m] = 0.0
         sn = np.linalg.norm(step, axis=1, keepdims=True)
         step = step * np.minimum(1.0, max_disp / np.maximum(sn, 1.0e-12))
         v_new = verts + step
 
-        # Post-trim Taubin fairing on trimmed & adjacent rough zones so filled pits blend seamlessly
-        polish_w = np.clip(outlier_m.astype(np.float64) + 0.5 * (W @ outlier_m.astype(np.float64)), 0.0, 1.0)
-        polish_w = np.where(pinned, 0.0, 0.85 * polish_w)[:, None]
-        n_polish = 28 if n_v >= 20000 else 8
+        # Post-trim Taubin fairing on trimmed zones & their smooth collar (strictly protects linear grooves & base)
+        polish_w = np.clip(outlier_m.astype(np.float64) + 0.55 * (W @ (W @ outlier_m.astype(np.float64))), 0.0, 1.0)
+        polish_w = np.where(effective_pinned | linear_groove_m, 0.0, 0.88 * polish_w)[:, None]
+        n_polish = 24 if (n_v >= 20000 and eff_rings >= 24) else (10 if n_v >= 20000 else 6)
         for _ in range(n_polish):
-            v_new = v_new + (0.42 * polish_w) * ((W @ v_new) - v_new)
-            v_new = v_new + (-0.43 * polish_w) * ((W @ v_new) - v_new)
+            v_new = v_new + (0.45 * polish_w) * ((W @ v_new) - v_new)
+            v_new = v_new + (-0.46 * polish_w) * ((W @ v_new) - v_new)
             delta_p = v_new - verts
             dn_p = np.linalg.norm(delta_p, axis=1, keepdims=True)
             v_new = verts + delta_p * np.minimum(1.0, max_disp / np.maximum(dn_p, 1.0e-12))
-            v_new[pinned] = verts[pinned]
+            v_new[effective_pinned | linear_groove_m] = verts[effective_pinned | linear_groove_m]
 
-    # Optional outer XY silhouette nub shave (removes small protruding bumps along the flank outline)
+    # Cleanly regularize detected linear grooves into a crisp, uniform recessed crease line
+    if np.any(linear_groove_m):
+        g_depth = np.clip(s_dev_fine, -0.0085 * diag, -0.0035 * diag)
+        g_depth_s = W @ (W @ np.where(linear_groove_m, g_depth, 0.0))
+        v_groove_tgt = v_env + g_depth_s[:, None] * n_env
+        g_step = np.where(linear_groove_m[:, None], 0.65 * (v_groove_tgt - v_new), 0.0)
+        gn = np.linalg.norm(g_step, axis=1, keepdims=True)
+        g_step = g_step * np.minimum(1.0, (0.012 * diag) / np.maximum(gn, 1.0e-12))
+        v_new = v_new + g_step
+
+    # 360-degree polar XY silhouette nub shave: shaves protruding spikes/lumps around the ENTIRE
+    # 360-degree outer outline (both X ends and Y flanks) without touching top-surface details (scroll wheel/buttons).
     n_sil_v = 0
     if bool(silhouette_trim_enable) and n_v >= 500:
-        x_lo, x_hi = float(v_new[:, 0].min()), float(v_new[:, 0].max())
-        x_span = max(x_hi - x_lo, 1.0e-6)
-        n_xb = 24
-        xb = np.clip(((v_new[:, 0] - x_lo) / x_span * (n_xb - 1)).astype(np.int32), 0, n_xb - 1)
-        y_hi_p = np.full(n_xb, np.nan, dtype=np.float64)
-        y_lo_p = np.full(n_xb, np.nan, dtype=np.float64)
-        for b in range(n_xb):
-            mb = (xb == b) & (~base_m)
-            if int(np.sum(mb)) >= 20:
-                y_hi_p[b] = float(np.percentile(v_new[mb, 1], 97.0))
-                y_lo_p[b] = float(np.percentile(v_new[mb, 1], 3.0))
-        val_x = np.isfinite(y_hi_p) & np.isfinite(y_lo_p)
-        if int(np.sum(val_x)) >= 6:
-            xg = np.arange(n_xb, dtype=np.float64)
-            y_hi_s = ndimage.median_filter(np.interp(xg, xg[val_x], y_hi_p[val_x]), size=5, mode="nearest")
-            y_lo_s = ndimage.median_filter(np.interp(xg, xg[val_x], y_lo_p[val_x]), size=5, mode="nearest")
-            xf = np.clip((v_new[:, 0] - x_lo) / x_span * (n_xb - 1), 0.0, float(n_xb - 1))
-            y_hi_v = np.interp(xf, xg, y_hi_s)
-            y_lo_v = np.interp(xf, xg, y_lo_s)
-            m_hi = free_m & (v_new[:, 1] > y_hi_v + 0.008 * diag)
-            m_lo = free_m & (v_new[:, 1] < y_lo_v - 0.008 * diag)
-            if np.any(m_hi | m_lo):
-                dy = np.where(m_hi, y_hi_v - v_new[:, 1], np.where(m_lo, y_lo_v - v_new[:, 1], 0.0))
-                dy = W @ (W @ (0.80 * dy))
-                dy = np.where(free_m, np.clip(dy, -max_disp, max_disp), 0.0)
-                v_new[:, 1] += dy
-                n_sil_v = int(np.sum(m_hi | m_lo))
+        cx_s = 0.5 * float(np.percentile(v_new[:, 0], 2.0) + np.percentile(v_new[:, 0], 98.0))
+        cy_s = 0.5 * float(np.percentile(v_new[:, 1], 2.0) + np.percentile(v_new[:, 1], 98.0))
+        dx_s = v_new[:, 0] - cx_s
+        dy_s = v_new[:, 1] - cy_s
+        r_s = np.hypot(dx_s, dy_s)
+        ang_s = np.mod(np.degrees(np.arctan2(dy_s, dx_s)), 360.0)
+        n_sec = 72
+        sec_id = np.clip((ang_s / 360.0 * n_sec).astype(np.int32), 0, n_sec - 1)
+        r_env_raw = np.full(n_sec, np.nan, dtype=np.float64)
+        for s in range(n_sec):
+            ms = (sec_id == s) & (~base_m)
+            if int(np.sum(ms)) >= 12:
+                # 96th percentile ignores isolated protruding border spikes
+                r_env_raw[s] = float(np.percentile(r_s[ms], 96.0))
+        val_s = np.isfinite(r_env_raw)
+        if int(np.sum(val_s)) >= 12:
+            # Circular interpolation + wrap-around median filter across 360 deg
+            idx_s = np.arange(n_sec, dtype=np.float64)
+            r_interp = np.interp(idx_s, idx_s[val_s], r_env_raw[val_s], period=float(n_sec))
+            r_smooth = ndimage.median_filter(r_interp, size=5, mode="wrap")
+            r_smooth = ndimage.uniform_filter1d(r_smooth, size=3, mode="wrap")
+            ang_f = ang_s / 360.0 * n_sec
+            r_lim = np.interp(ang_f, idx_s, r_smooth, period=float(n_sec))
+            # Only shave outer-silhouette vertices (lateral normals |n_z| < 0.72) protruding past r_lim
+            out_spike = free_m & (np.abs(v_norms[:, 2]) < 0.72) & (r_s > r_lim + 0.004 * diag)
+            if np.any(out_spike):
+                dr_s = np.where(out_spike, r_lim - r_s, 0.0)
+                dr_s = W @ (W @ (0.90 * dr_s))
+                dr_s = np.where(free_m & (r_s > 1.0e-6), np.clip(dr_s, -1.5 * max_disp, 0.0), 0.0)
+                v_new[:, 0] += dr_s * (dx_s / np.maximum(r_s, 1.0e-9))
+                v_new[:, 1] += dr_s * (dy_s / np.maximum(r_s, 1.0e-9))
+                n_sil_v = int(np.sum(out_spike))
 
-    v_new[pinned] = verts[pinned]
+    v_new[effective_pinned] = verts[effective_pinned]
     disp_all = np.linalg.norm(v_new - verts, axis=1)
     adj_m = disp_all > (1.0e-4 * diag)
     if not np.any(adj_m):
@@ -2055,6 +2172,7 @@ def pre_smooth_trim_lumps_and_pits(
         "vertices_trimmed": int(np.sum(adj_m)),
         "lumps_trimmed": n_lumps,
         "pits_filled": n_pits,
+        "linear_grooves_preserved": int(np.sum(linear_groove_m)),
         "silhouette_nubs_shaved": n_sil_v,
         "p95_disp_frac_diag": round(float(np.percentile(disp_all[adj_m], 95) / diag), 6),
     }
@@ -2667,6 +2785,7 @@ def restore_planar_faces_confidence_aware(
     v_new = verts.copy()
     total_adj_mask = np.zeros(n_v, dtype=bool)
     total_art_adj_mask = np.zeros(n_v, dtype=bool)
+    total_crater_mask = np.zeros(n_v, dtype=bool)
     planes_restored: list[dict[str, Any]] = []
 
     for s_name, n_axis in principal_axes:
@@ -2693,24 +2812,22 @@ def restore_planar_faces_confidence_aware(
             continue
 
         # Compute exact inward clearance from the 4 perpendicular box planes so vertices inside the
-        # 2D face interior (including steep 40-85 deg MVS lump/crater walls!) are flattened cleanly,
-        # while vertices near the true outer box rim/corners stay at weight 0 (zero rim spikes).
+        # 2D face interior (including steep 40-85 deg MVS lump walls) are flattened cleanly,
+        # while genuine molded recesses and outer box rims/corners are respected.
         clearances = [modal_offsets[p_n] - (verts @ p_ax) for p_n, p_ax in perp_map[s_name]]
         d_perp_min = np.minimum(np.minimum(clearances[0], clearances[1]), np.minimum(clearances[2], clearances[3]))
         spatial_interior_w = np.clip((d_perp_min - 0.018 * diag) / (0.032 * diag), 0.0, 1.0) ** 2
         macro_align = v_norms_macro @ n_axis
-        macro_w = (np.clip((macro_align - 0.45) / 0.35, 0.0, 1.0) ** 2) * macro_rim_guard
+        macro_w = (np.clip((macro_align - 0.35) / 0.35, 0.0, 1.0) ** 2) * macro_rim_guard
 
         all_signed_err = plane_d - (verts @ n_axis)
-        crater_max_dev = max(art_max_dev, 0.18 * diag)
-        is_deep_crater = (all_signed_err > 0.015 * diag) & (all_signed_err <= crater_max_dev)
         interior_cliff_m = (
-            (spatial_interior_w > 0.05)
-            & (macro_w > 0.08)
+            (spatial_interior_w > 0.04)
+            & (macro_w > 0.06)
             & (~struct_v)
             & (~bottom_flat if has_flat_base else True)
-            & ((np.abs(all_signed_err) <= art_max_dev) | is_deep_crater)
-            & ((vc < 0.78) | art_v | is_deep_crater)
+            & (np.abs(all_signed_err) <= art_max_dev)
+            & ((vc < 0.78) | art_v)
         )
         side_m = norm_side_m | interior_cliff_m
         side_idx = np.nonzero(side_m)[0]
@@ -2795,7 +2912,7 @@ def restore_planar_faces_confidence_aware(
     tmp_m.compute_triangle_normals()
     tmp_m.compute_vertex_normals()
     rough_mid = _compute_local_normal_roughness(W, np.asarray(tmp_m.vertex_normals, dtype=np.float64))
-    spiked = total_adj_mask & ((rough_mid - rough_before) > 0.035)
+    spiked = total_adj_mask & (~total_crater_mask) & ((rough_mid - rough_before) > 0.035)
     n_spiked_damped = int(np.sum(spiked))
     if n_spiked_damped > 0:
         # Spread damping 1 ring outward to relax emerging creases cleanly
