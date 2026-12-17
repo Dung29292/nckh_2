@@ -1427,8 +1427,20 @@ def score_and_validate_round(
 
     base_by_name = {c.sample_name: c for c in (baseline_metrics or [])}
 
+    regressed_failures = [
+        c.sample_name
+        for c in failed_clips
+        if c.sample_name in base_by_name and base_by_name[c.sample_name].error is None
+    ]
+    if regressed_failures:
+        safety_ok = False
+        safety_reason = (
+            "REJECT: previously valid clips failed evaluation: "
+            + ", ".join(sorted(regressed_failures))
+        )
+
     # Safety Gate 1: Through-hole preservation (never flood open spoke holes)
-    for c in ok_clips:
+    for c in (ok_clips if safety_ok else []):
         if c.sample_name in st_cfg.through_hole_samples:
             if c.depth_added_ratio > st_cfg.through_hole_max_added_ratio:
                 safety_ok = False
@@ -1893,8 +1905,14 @@ def _write_learned_profiles_yaml(
     pool_surface_counts: dict[str, int] | None = None,
     caution_lessons: list[dict[str, Any]] | None = None,
 ) -> None:
-    """Persist best learned depth/meshing, surface-type parameters & caution lessons into configs/learned_profiles.yaml."""
-    payload: dict[str, Any] = {
+    """Merge learned parameters into the cumulative profile document atomically."""
+    existing: dict[str, Any] = {}
+    if out_path.exists():
+        loaded = yaml.safe_load(out_path.read_text(encoding="utf-8"))
+        if isinstance(loaded, dict):
+            existing = loaded
+
+    update: dict[str, Any] = {
         "metadata": {
             "generated_at": datetime.datetime.now().isoformat(timespec="seconds"),
             "best_round": int(best_round),
@@ -1907,11 +1925,18 @@ def _write_learned_profiles_yaml(
     }
     surf_profiles = derive_surface_profiles(best_params, clip_metrics)
     if surf_profiles:
-        payload["surface_profiles"] = surf_profiles
-    if caution_lessons:
-        payload["caution_lessons"] = list(caution_lessons)
+        update["surface_profiles"] = surf_profiles
+    if caution_lessons is not None:
+        update["caution_lessons"] = list(caution_lessons)
+
+    payload = deep_merge(existing, update)
     out_path.parent.mkdir(parents=True, exist_ok=True)
-    out_path.write_text(yaml.safe_dump(payload, sort_keys=False, allow_unicode=True), encoding="utf-8")
+    tmp_path = out_path.with_suffix(f"{out_path.suffix}.tmp")
+    tmp_path.write_text(
+        yaml.safe_dump(payload, sort_keys=False, allow_unicode=True),
+        encoding="utf-8",
+    )
+    tmp_path.replace(out_path)
 
 
 def generate_training_summary_report(
@@ -2305,6 +2330,7 @@ def run_self_training(
     )
     round_summaries: list[RoundSummary] = []
     consecutive_full_failures = 0
+    best_clip_metrics = list(baseline_metrics)
 
     for r in range(1, max_rounds + 1):
         t_round = time.perf_counter()
@@ -2394,7 +2420,7 @@ def run_self_training(
         )
         cand_score, safety_ok, safety_reason, agg = score_and_validate_round(
             clip_metrics=clip_metrics,
-            baseline_metrics=baseline_metrics,
+            baseline_metrics=best_clip_metrics,
             st_cfg=cfg_st,
         )
 
@@ -2421,6 +2447,7 @@ def run_self_training(
             best_params = copy.deepcopy(cand_params)
             best_score = cand_score
             best_round = r
+            best_clip_metrics = list(clip_metrics)
             _write_learned_profiles_yaml(
                 out_path=learned_profiles_path,
                 best_params=best_params,
@@ -2487,14 +2514,6 @@ def run_self_training(
 
     # Persist cumulative pool manifest and ensure learned_profiles.yaml always includes surface_profiles
     pool.save_manifest()
-    best_clip_metrics = baseline_metrics
-    for rs in round_summaries:
-        if rs.round_idx == best_round:
-            best_clip_metrics = [
-                ClipEvalMetrics(**{k: v for k, v in cm.items() if k in ClipEvalMetrics.__dataclass_fields__})
-                for cm in rs.clip_metrics
-            ]
-            break
     _write_learned_profiles_yaml(
         out_path=learned_profiles_path,
         best_params=best_params,

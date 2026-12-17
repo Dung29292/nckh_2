@@ -166,6 +166,7 @@ reconstruction:
   mvs_min_num_pixels: 2        # With geom_consistency=true + post_mask_filter, 2 views retains dark lower walls without floaters
   mvs_adaptive_min_pixels: true # Automatically relax min_num_pixels on sparse fusion / large gaps
   mvs_sparse_refuse_points: 15000 # Re-run stereo_fusion with min_num_pixels=2 if first pass yields fewer points
+  mvs_min_output_points: 500   # Fail Step 3 early when fusion output is unusably small
   mvs_max_reproj_error: 2.5    # Balanced reprojection threshold for geometric-consistent MVS fusion
   mvs_post_mask_filter: true   # Enforce multi-view mask consistency after fusion to remove background/support bleed
   mvs_mask_min_consistency: 0.65 # Require >= 65% visible-view mask consistency to strip silhouette edge fins

@@ -1,6 +1,7 @@
 """Buoc 4: Don sach point cloud (Open3D) + Dung mesh 3D tong quat -> .obj."""
 from __future__ import annotations
 
+import json
 from pathlib import Path
 import shutil
 from typing import Any
@@ -851,26 +852,42 @@ def compute_viewing_sphere_coverage(
     coverage gate status, and actionable capture recommendations.
     """
     if not pose_records or len(pose_records) < 3:
+        max_gap = 360.0
         return {
             "num_poses": len(pose_records) if pose_records else 0,
             "status": "insufficient_poses",
             "passed": False,
             "isolated": True,
             "azimuth_coverage_deg": 0.0,
-            "max_angular_gap_deg": 360.0,
+            "max_angular_gap_deg": max_gap,
+            "max_allowed_gap_deg": float(max_allowed_gap_deg),
             "elevation_span_deg": 0.0,
             "grid_coverage_pct": 0.0,
             "missing_sectors": [],
+            "reason": "at_least_3_calibrated_poses_required",
             "recommendation": "Need at least 15-30 calibrated views orbiting around the object.",
         }
 
     traj = analyze_spherical_trajectory(pose_records)
     centers = np.array([r.center for r in pose_records], dtype=np.float64)
-    cent_mean = centers.mean(axis=0)
-    rel = centers - cent_mean[None, :]
-    r_xy = np.hypot(rel[:, 0], rel[:, 1])
-    az_deg = np.mod(np.degrees(np.arctan2(rel[:, 1], rel[:, 0])), 360.0)
-    el_deg = np.degrees(np.arctan2(rel[:, 2], np.maximum(r_xy, 1.0e-9)))
+    target = np.asarray(traj.target_center, dtype=np.float64)
+    up = np.asarray(traj.up_axis, dtype=np.float64)
+    up /= max(float(np.linalg.norm(up)), 1.0e-12)
+    ref = np.array([1.0, 0.0, 0.0], dtype=np.float64)
+    if abs(float(np.dot(ref, up))) > 0.9:
+        ref = np.array([0.0, 1.0, 0.0], dtype=np.float64)
+    axis_x = np.cross(up, ref)
+    axis_x /= max(float(np.linalg.norm(axis_x)), 1.0e-12)
+    axis_y = np.cross(up, axis_x)
+    axis_y /= max(float(np.linalg.norm(axis_y)), 1.0e-12)
+
+    rel = centers - target[None, :]
+    horizontal_x = rel @ axis_x
+    horizontal_y = rel @ axis_y
+    vertical = rel @ up
+    horizontal_radius = np.hypot(horizontal_x, horizontal_y)
+    az_deg = np.mod(np.degrees(np.arctan2(horizontal_y, horizontal_x)), 360.0)
+    el_deg = np.degrees(np.arctan2(vertical, np.maximum(horizontal_radius, 1.0e-9)))
 
     az_idx = np.clip((az_deg / 360.0 * n_az_bins).astype(np.int32), 0, n_az_bins - 1)
     el_lo, el_hi = -10.0, 80.0
@@ -881,12 +898,11 @@ def compute_viewing_sphere_coverage(
         grid[int(ei), int(ai)] += 1
 
     theta_cov = float(traj.theta_cov_deg)
-    max_gap = float(np.clip(360.0 - theta_cov, 0.0, 360.0))
+    max_gap = float(traj.max_angular_gap_deg)
     gate = check_multiview_coverage_gate(max_gap, max_allowed_gap_deg=max_allowed_gap_deg)
 
     missing_sectors: list[dict[str, Any]] = []
     az_step = 360.0 / float(n_az_bins)
-    el_step = (el_hi - el_lo) / float(n_el_bins)
     for ai in range(n_az_bins):
         if int(grid[:, ai].sum()) == 0:
             missing_sectors.append({
@@ -3218,11 +3234,32 @@ def run(
     pose_traj = analyze_spherical_trajectory(pose_records) if len(pose_records) >= 3 else None
     cam_up_axis = estimate_elevation_invariant_up(pose_records, target=pc_center) if pose_records else None
     theta_cov_deg = float(pose_traj.theta_cov_deg) if pose_traj is not None else None
-    max_gap_deg = (360.0 - theta_cov_deg) if theta_cov_deg is not None else None
-    cov_gate = check_multiview_coverage_gate(
-        max_gap_deg,
-        max_allowed_gap_deg=float(e.get("max_allowed_angular_gap_deg", 180.0)),
-    )
+    max_gap_deg = float(pose_traj.max_angular_gap_deg) if pose_traj is not None else None
+    if pose_records:
+        coverage_report = compute_viewing_sphere_coverage(
+            pose_records,
+            n_az_bins=int(e.get("coverage_azimuth_bins", 12)),
+            n_el_bins=int(e.get("coverage_elevation_bins", 4)),
+            max_allowed_gap_deg=float(e.get("max_allowed_angular_gap_deg", 180.0)),
+        )
+        sample_output_dir = out_dir
+        sample_output_dir.mkdir(parents=True, exist_ok=True)
+        coverage_path = sample_output_dir / "viewing_sphere_coverage.json"
+        coverage_path.write_text(
+            json.dumps(coverage_report, indent=2, ensure_ascii=False),
+            encoding="utf-8",
+        )
+        if bool(e.get("coverage_heatmap_enable", True)):
+            export_viewing_sphere_heatmap(
+                coverage_report,
+                sample_output_dir / "viewing_sphere_coverage.png",
+            )
+        cov_gate = coverage_report
+    else:
+        cov_gate = check_multiview_coverage_gate(
+            max_gap_deg,
+            max_allowed_gap_deg=float(e.get("max_allowed_angular_gap_deg", 180.0)),
+        )
     if not cov_gate["passed"]:
         print(
             f"  [Coverage Gate WARNING] {sample_name}: status={cov_gate['status']} "
@@ -3271,6 +3308,20 @@ def run(
         diag = max(robust_diag(np.asarray(pc.points, dtype=np.float64)), 1e-6)
     else:
         support_plane = None
+
+    symmetry_report = discover_object_symmetries(
+        np.asarray(pc.points, dtype=np.float64),
+        diag=diag,
+        min_overlap=float(e.get("symmetry_min_overlap", 0.75)),
+        inlier_frac=float(e.get("symmetry_inlier_diag_frac", 0.025)),
+        p50_max_frac=float(e.get("symmetry_p50_max_frac", 0.025)),
+        rotational_orders=tuple(int(v) for v in e.get("symmetry_rotational_orders", [2, 3, 4, 6])),
+    )
+    symmetry_path = out_dir / "symmetry_diagnostics.json"
+    symmetry_path.write_text(
+        json.dumps(symmetry_report, indent=2, ensure_ascii=False),
+        encoding="utf-8",
+    )
 
     # 3. ALL normals, symmetry completion, MLS, Poisson & planar base capping run EXCLUSIVELY inside P_canonical
     print("[Buoc 4] Dinh huong phap tuyen trong he chuan...")

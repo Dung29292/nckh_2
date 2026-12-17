@@ -204,7 +204,8 @@ def run(sample_name: str, cfg: dict[str, Any]) -> None:
     dis = cv2.DISOpticalFlow_create(cv2.DISOPTICAL_FLOW_PRESET_FAST)
 
     cap = cv2.VideoCapture(str(video))
-    total = int(cap.get(cv2.CAP_PROP_FRAME_COUNT)) or None
+    total_raw = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+    total = total_raw if total_raw > 0 else None
 
     cfg_stride = int(b.get("analyze_stride", 0))
     if cfg_stride > 0:
@@ -319,13 +320,24 @@ def run(sample_name: str, cfg: dict[str, Any]) -> None:
 
             n += 1
             out_file = out / f"frame_{n:05d}.jpg"
-            cv2.imwrite(str(out_file), frame, [cv2.IMWRITE_JPEG_QUALITY, int(b.get("jpg_quality", 95))])
+            written = cv2.imwrite(
+                str(out_file),
+                frame,
+                [cv2.IMWRITE_JPEG_QUALITY, int(b.get("jpg_quality", 95))],
+            )
+            if not written:
+                raise OSError(f"Failed to write selected frame: {out_file}")
 
         idx += 1
         pbar.update(1)
 
     cap.release()
     pbar.close()
+
+    if n != len(keep_raw_set):
+        raise RuntimeError(
+            f"Frame export incomplete: wrote {n}/{len(keep_raw_set)} selected frames"
+        )
 
     csv_path = sdir / "blur_scores.csv"
     with open(csv_path, "w", newline="", encoding="utf-8") as f:

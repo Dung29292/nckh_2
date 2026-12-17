@@ -830,7 +830,13 @@ def evaluate_detail_preservation_guard(
     if exclude_artifact_mask is not None and len(exclude_artifact_mask) == len(vb):
         high_conf_v = high_conf_v & (~np.asarray(exclude_artifact_mask, dtype=bool))
     if int(np.sum(high_conf_v)) < 20:
-        high_conf_v = np.ones(len(vb), dtype=bool)
+        return {
+            "evaluated": False,
+            "passed": True,
+            "action": "skipped",
+            "reason": "insufficient_clean_vertices",
+            "clean_vertices": int(np.sum(high_conf_v)),
+        }
 
     def _mean_sharp_dihedral_deg(
         verts: np.ndarray,
@@ -954,11 +960,15 @@ def diagnose_sample_upstream_inputs(
                 )
             if int(pose_d.get("fusion_min_num_pixels_used", 3)) <= 2:
                 diag["issues_detected"].append("weak_2view_mvs_fusion_noise_risk")
-            fused_n = max(int(pose_d.get("fused_points", 0)), 1)
+            fused_n = max(int(pose_d.get("fused_points", 0)), 0)
             void_n = int(pose_d.get("depth_void_fill_points_added", 0))
             diag["point_cloud"]["fused_points"] = fused_n
             diag["point_cloud"]["depth_void_fill_points_added"] = void_n
-            diag["point_cloud"]["depth_void_fill_ratio_pct"] = round(100.0 * void_n / fused_n, 3)
+            diag["point_cloud"]["depth_void_fill_ratio_pct"] = (
+                round(100.0 * void_n / fused_n, 3) if fused_n > 0 else None
+            )
+            if fused_n == 0:
+                diag["issues_detected"].append("empty_mvs_fusion")
         except Exception:
             pass
 
@@ -1134,17 +1144,20 @@ def compute_actual_mesh_displacement(
     if len(v0) == 0 or len(v1) == 0:
         return {"mean_disp_pct_diag": 0.0, "p95_disp_pct_diag": 0.0, "max_disp_pct_diag": 0.0, "moved_gt_1pct_diag_pct": 0.0}
     diag = max(float(np.linalg.norm(v0.max(axis=0) - v0.min(axis=0))), 1.0e-6)
-    if len(v0) == len(v1):
-        d = np.linalg.norm(v1 - v0, axis=1)
-    else:
-        sub_n = min(len(v1), 25000)
-        v1_s = v1[np.linspace(0, len(v1) - 1, sub_n, dtype=np.int64)]
-        d, _ = cKDTree(v0).query(v1_s, k=1, workers=-1)
+    n0 = min(len(v0), 25000)
+    n1 = min(len(v1), 25000)
+    v0_s = v0[np.linspace(0, len(v0) - 1, n0, dtype=np.int64)]
+    v1_s = v1[np.linspace(0, len(v1) - 1, n1, dtype=np.int64)]
+    d_0_to_1, _ = cKDTree(v1).query(v0_s, k=1, workers=-1)
+    d_1_to_0, _ = cKDTree(v0).query(v1_s, k=1, workers=-1)
+    d = np.concatenate([d_0_to_1, d_1_to_0])
     return {
         "mean_disp_pct_diag": round(float(np.mean(d) / diag * 100.0), 3),
         "p95_disp_pct_diag": round(float(np.percentile(d, 95) / diag * 100.0), 3),
         "max_disp_pct_diag": round(float(np.max(d) / diag * 100.0), 3),
         "moved_gt_1pct_diag_pct": round(float(np.mean(d > 0.01 * diag) * 100.0), 2),
+        "before_to_after_mean_pct_diag": round(float(np.mean(d_0_to_1) / diag * 100.0), 3),
+        "after_to_before_mean_pct_diag": round(float(np.mean(d_1_to_0) / diag * 100.0), 3),
     }
 
 

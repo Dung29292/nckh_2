@@ -22,7 +22,11 @@ from nckh_2.backends.alignment import (
     align_to_reference_multistart,
     detect_and_prune_ghost_shells,
 )
-from nckh_2.backends.features import MeshFeatureMap, detect_mesh_features
+from nckh_2.backends.features import (
+    MeshFeatureMap,
+    classify_surface_curvature_zones,
+    detect_mesh_features,
+)
 from nckh_2.backends.geometry import (
     MeshDiagnostics,
     clean_mesh_global,
@@ -71,6 +75,7 @@ from nckh_2.evaluation.mesh_audit import (
     evaluate_detail_preservation_guard,
     load_reference_points,
     print_audit_summary,
+    render_6view_before_after_sheet,
     save_audit_comparison_figure,
     save_stage_ledger,
 )
@@ -517,6 +522,8 @@ def refine_mesh_with_report(
         ref_confidence=ref_confidence,
     )
     stage_notes["regional_confidence"] = reg_conf_report
+    curvature_labels, curvature_report = classify_surface_curvature_zones(out)
+    stage_notes["surface_curvature_zones"] = curvature_report
 
     # Selective suppression of misaligned MVS/depth seam scars while strictly preserving structural details
     seam_art_cfg = (
@@ -543,7 +550,9 @@ def refine_mesh_with_report(
             planar_off_frac=float(seam_art_cfg.get("planar_off_frac", 0.015)),
         )
         seam_artifact_mask = cls_labels == 2
-        seam_structural_mask = cls_labels == 1
+        seam_structural_mask = (cls_labels == 1) | (
+            (curvature_labels == 0) & (~seam_artifact_mask)
+        )
         out, seam_art_stats = suppress_misaligned_seam_artifacts(
             out,
             vertex_confidence=reg_v_conf if len(reg_v_conf) == len(out.vertices) else None,
@@ -719,6 +728,7 @@ def refine_mesh_with_report(
                 f"{pl_stats.get('vertices_adjusted'):,} verts (artifact_flat={pl_stats.get('artifact_vertices_flattened', 0):,}, "
                 f"P95_disp={pl_stats.get('p95_disp_frac_diag')*100:.2f}% diag)"
             )
+        clean_half_applied = False
         if bool(planar_cfg.get("clean_half_mirror_enable", False)):
             if bool(planar_cfg.get("clean_half_auto_multi_axis", True)):
                 cand_ax = tuple(int(a) for a in planar_cfg.get("clean_half_candidate_axes", [0, 1]))
@@ -739,9 +749,10 @@ def refine_mesh_with_report(
                     max_bbox_dev_pct=float(planar_cfg.get("clean_half_max_bbox_dev_pct", 4.0)),
                 )
             stage_notes["clean_half_mirror"] = ch_stats
-            if ch_stats.get("applied", False):
+            clean_half_applied = bool(ch_stats.get("applied", False))
+            if clean_half_applied:
                 print(f"  Clean-half mirror reconstruction: {ch_stats}")
-        elif bool(planar_cfg.get("symmetry_support_enable", False)):
+        if bool(planar_cfg.get("symmetry_support_enable", False)) and not clean_half_applied:
             out, pbs_stats = apply_planar_box_symmetry_support(
                 out,
                 vertex_confidence=reg_v_conf if len(reg_v_conf) == len(out.vertices) else None,
@@ -1146,13 +1157,25 @@ def refine_mesh_with_report(
         if audit_dir is not None:
             audit_dir.mkdir(parents=True, exist_ok=True)
             ledger_path = audit_dir / "stage_metrics.json"
-            save_stage_ledger(audit_reports, ledger_path, extra={"stage_notes": stage_notes})
             if bool(_opt(cfg, "audit", "render_visuals", True)):
                 fig_path = audit_dir / "before_after_6side_audit.png"
                 dpi = int(_opt(cfg, "audit", "render_dpi", 150))
                 save_audit_comparison_figure(orig_snapshot, out, audit_reports[0], audit_reports[-1], fig_path, dpi=dpi)
-                print(f"  [Audit] Da luu JSON -> {ledger_path}")
+                try:
+                    stage_notes["actual_mesh_displacement"] = render_6view_before_after_sheet(
+                        orig_snapshot,
+                        out,
+                        audit_dir / "mesh_before_after_6view.png",
+                        title="Mesh refinement before and after",
+                    )
+                except (ImportError, OSError, RuntimeError, ValueError) as exc:
+                    stage_notes["actual_mesh_displacement"] = {
+                        "rendered": False,
+                        "error": str(exc),
+                    }
                 print(f"  [Audit] Da luu PNG  -> {fig_path}")
+            save_stage_ledger(audit_reports, ledger_path, extra={"stage_notes": stage_notes})
+            print(f"  [Audit] Da luu JSON -> {ledger_path}")
 
     diag_after = compute_mesh_diagnostics(out)
     report = RefineReport(

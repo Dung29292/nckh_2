@@ -602,6 +602,7 @@ def run(sample_name: str, cfg: dict[str, Any]) -> None:
     dilate_px = m.get("dilate_px", 0)
     kernel_dilate = np.ones((dilate_px * 2 + 1, dilate_px * 2 + 1), np.uint8) if dilate_px > 0 else None
     kernel_close = cv2.getStructuringElement(cv2.MORPH_ELLIPSE, (3, 3))
+    saved_mask_indices: set[int] = set()
 
     def _save(frame_idx: int, mask_logits: torch.Tensor) -> None:
         raw = (mask_logits[0] > 0.0).cpu().numpy()
@@ -654,7 +655,10 @@ def run(sample_name: str, cfg: dict[str, Any]) -> None:
         mask = cv2.morphologyEx(mask, cv2.MORPH_CLOSE, kernel_close)
         if kernel_dilate is not None:
             mask = cv2.dilate(mask, kernel_dilate)
-        cv2.imwrite(str(masks_dir / frame_files[frame_idx].replace(".jpg", ".png")), mask)
+        mask_path = masks_dir / frame_files[frame_idx].replace(".jpg", ".png")
+        if not cv2.imwrite(str(mask_path), mask):
+            raise OSError(f"Failed to write propagated mask: {mask_path}")
+        saved_mask_indices.add(int(frame_idx))
 
         if save_cutouts:
             orig_img = cv2.imread(str(frames_dir / frame_files[frame_idx]))
@@ -693,6 +697,14 @@ def run(sample_name: str, cfg: dict[str, Any]) -> None:
         shutil.rmtree(vframes_dir, ignore_errors=True)
         clear_cuda_cache()
 
+    missing_mask_indices = sorted(set(range(len(frame_files))) - saved_mask_indices)
+    if missing_mask_indices:
+        preview = ", ".join(str(i) for i in missing_mask_indices[:10])
+        raise RuntimeError(
+            f"SAM 2 propagation incomplete: missing {len(missing_mask_indices)} frame masks "
+            f"(indices: {preview})"
+        )
+
     # Compute and persist mask quality diagnostics (area coverage, temporal IoU, area/aspect jumps, holes)
     try:
         import json
@@ -709,7 +721,7 @@ def run(sample_name: str, cfg: dict[str, Any]) -> None:
     except Exception as err:
         print(f"  [Step 2] Skipped mask diagnostics: {err}")
 
-    print(f"[Step 2] Created {len(frame_files)} Focus Masks -> {masks_dir}")
+    print(f"[Step 2] Created {len(saved_mask_indices)} Focus Masks -> {masks_dir}")
 
 
 class MaskingStage:

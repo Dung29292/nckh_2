@@ -278,6 +278,22 @@ def main() -> None:
         if prefix and prefix not in ("sample", "video") and cur_prompt in ("object", "box", ""):
             cfg["masking"]["prompt"] = prefix
 
+    if args.profile is None and bool(cfg.get("mesh_refine", {}).get("use_learned_profiles", True)):
+        from nckh_2.core.config import apply_learned_surface_profile
+
+        cfg, learned_info = apply_learned_surface_profile(
+            cfg,
+            prompt=str(cfg.get("masking", {}).get("prompt", "")),
+            sample_name=name,
+        )
+        cfg["_learned_profile_info"] = learned_info
+        if learned_info.get("loaded"):
+            print(
+                "  [Learned Memory] Applied learned depth/mesh profiles "
+                f"for surface_type={learned_info.get('surface_type')}"
+            )
+        _apply_refine_cli_overrides(cfg, args)
+
     mode = _resolve_mode(name, cfg, args.mode, need_mode)
     cfg["reconstruction"]["capture_mode"] = mode
 

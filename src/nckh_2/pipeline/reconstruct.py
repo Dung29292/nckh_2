@@ -710,6 +710,13 @@ def _dense_mvs(
         except Exception:
             pass
 
+    min_output_points = max(3, int(rc.get("mvs_min_output_points", 500)))
+    if n_fused < min_output_points:
+        raise RuntimeError(
+            f"Dense fusion produced only {n_fused} points after optional depth completion; "
+            f"at least {min_output_points} are required for meshing"
+        )
+
     out_ply = paths.output_dir(sample_name) / "point_cloud.ply"
     out_ply.parent.mkdir(parents=True, exist_ok=True)
     shutil.copy(dense / "fused.ply", out_ply)
